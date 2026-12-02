@@ -1,11 +1,13 @@
 use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, WebSocket, WebSocketError};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::{mpsc, Arc};
 use std::thread::{spawn, JoinHandle};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::channel;
-use tracing::{error, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 use crate::capturable::{get_capturables, Capturable};
 use crate::input::device::InputDevice;
@@ -351,15 +353,218 @@ fn handle_video<S: WeylusSender + Clone + 'static>(
     }
 }
 
+struct HighResSleeper {
+    #[cfg(windows)]
+    handle: winapi::um::winnt::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for HighResSleeper {}
+
+impl HighResSleeper {
+    fn new() -> Self {
+        #[cfg(windows)]
+        {
+            const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: winapi::shared::minwindef::DWORD = 0x0000_0002;
+            unsafe {
+                let handle = winapi::um::synchapi::CreateWaitableTimerExW(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    winapi::um::winnt::TIMER_ALL_ACCESS,
+                );
+                Self { handle }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    fn sleep_micros(&self, micros: u64) {
+        if micros < 300 {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if !self.handle.is_null() {
+                unsafe {
+                    let mut due_time: winapi::um::winnt::LARGE_INTEGER = std::mem::zeroed();
+                    *due_time.QuadPart_mut() = -((micros.min(5_000) as i64) * 10);
+                    if winapi::um::synchapi::SetWaitableTimer(
+                        self.handle,
+                        &due_time,
+                        0,
+                        None,
+                        std::ptr::null_mut(),
+                        0,
+                    ) != 0
+                    {
+                        winapi::um::synchapi::WaitForSingleObject(self.handle, 10);
+                        return;
+                    }
+                }
+            }
+            // Do not fallback to std::thread::sleep (15.6ms granularity on Windows)
+            return;
+        }
+        #[cfg(not(windows))]
+        std::thread::sleep(Duration::from_micros(micros.min(5_000)));
+    }
+}
+
+impl Drop for HighResSleeper {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.handle.is_null() {
+                winapi::um::handleapi::CloseHandle(self.handle);
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+fn is_hover_move(ev: &PointerEvent) -> bool {
+    ev.event_type == PointerEventType::MOVE
+        && !ev.buttons.intersects(Button::PRIMARY | Button::SECONDARY | Button::AUXILARY | Button::ERASER)
+        && ev.pressure == 0.0
+}
+
 pub struct WsWeylusReceiver {
     recv: tokio::sync::mpsc::Receiver<MessageInbound>,
+    pending: VecDeque<MessageInbound>,
+    sleeper: HighResSleeper,
+    last_contact_inject: Option<Instant>,
+    last_contact_recv: Option<Instant>,
+    last_jitter_log: Option<Instant>,
+}
+
+impl WsWeylusReceiver {
+    fn new(recv: tokio::sync::mpsc::Receiver<MessageInbound>) -> Self {
+        Self {
+            recv,
+            pending: VecDeque::with_capacity(64),
+            sleeper: HighResSleeper::new(),
+            last_contact_inject: None,
+            last_contact_recv: None,
+            last_jitter_log: None,
+        }
+    }
+
+    fn coalesce_pending(pending: &mut VecDeque<MessageInbound>) {
+        // 1. Always jump to the latest hover position when multiple hover moves are queued.
+        while pending.len() >= 2 {
+            let should_drop_front = match (&pending[0], &pending[1]) {
+                (MessageInbound::PointerEvent(a), MessageInbound::PointerEvent(b)) => {
+                    is_hover_move(a) && is_hover_move(b) && a.pointer_type == b.pointer_type
+                }
+                _ => false,
+            };
+            if should_drop_front {
+                pending.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        // 2. Only during a large backlog (>16 events after a network stall), drop
+        //    tiny sub-2px intermediate MOVE points so Windows catches up without choking.
+        while pending.len() > 16 {
+            let should_drop_front = match (&pending[0], &pending[1]) {
+                (MessageInbound::PointerEvent(a), MessageInbound::PointerEvent(b)) => {
+                    a.event_type == PointerEventType::MOVE
+                        && b.event_type == PointerEventType::MOVE
+                        && a.pointer_type == b.pointer_type
+                        && a.buttons == b.buttons
+                        && ((a.x - b.x).abs() + (a.y - b.y).abs()) < 0.002
+                }
+                _ => false,
+            };
+            if should_drop_front {
+                pending.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 impl Iterator for WsWeylusReceiver {
     type Item = Result<MessageInbound, Infallible>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.recv.blocking_recv().map(Ok)
+        let mut was_empty = false;
+        if self.pending.is_empty() {
+            was_empty = true;
+            let first = self.recv.blocking_recv()?;
+            self.pending.push_back(first);
+        }
+        while let Ok(msg) = self.recv.try_recv() {
+            self.pending.push_back(msg);
+        }
+
+        if was_empty && self.pending.len() >= 1 {
+            let now = Instant::now();
+            if let Some(MessageInbound::PointerEvent(ev)) = self.pending.front() {
+                if ev.event_type == PointerEventType::MOVE && !is_hover_move(ev) {
+                    if let Some(prev) = self.last_contact_recv {
+                        let gap_ms = now.duration_since(prev).as_millis();
+                        if gap_ms >= 50 {
+                            let can_log = self
+                                .last_jitter_log
+                                .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(3));
+                            if can_log {
+                                debug!(
+                                    "Network arrival gap during stroke: {}ms (burst {} events)",
+                                    gap_ms,
+                                    self.pending.len()
+                                );
+                                self.last_jitter_log = Some(now);
+                            }
+                        }
+                    }
+                    self.last_contact_recv = Some(now);
+                } else if ev.event_type == PointerEventType::DOWN {
+                    self.last_contact_recv = Some(now);
+                } else if matches!(
+                    ev.event_type,
+                    PointerEventType::UP | PointerEventType::CANCEL | PointerEventType::LEAVE
+                ) {
+                    self.last_contact_recv = None;
+                }
+            }
+        }
+
+        Self::coalesce_pending(&mut self.pending);
+        let msg = self.pending.pop_front()?;
+
+        if let MessageInbound::PointerEvent(ref ev) = msg {
+            if ev.event_type == PointerEventType::MOVE && !is_hover_move(ev) {
+                // Bounded 1.5ms sub-frame spacing (~600Hz ceiling, >2x faster than 240Hz)
+                // ONLY when multiple points arrived together and no large backlog exists,
+                // so Windows gets distinct GetTickCount() timestamps without ever lagging.
+                if self.pending.len() <= 6 {
+                    if let Some(prev) = self.last_contact_inject {
+                        let elapsed_us = Instant::now().duration_since(prev).as_micros() as u64;
+                        if elapsed_us < 1_500 {
+                            self.sleeper.sleep_micros(1_500 - elapsed_us);
+                        }
+                    }
+                }
+                self.last_contact_inject = Some(Instant::now());
+            } else if ev.event_type == PointerEventType::DOWN {
+                self.last_contact_inject = Some(Instant::now());
+            } else if matches!(
+                ev.event_type,
+                PointerEventType::UP | PointerEventType::CANCEL | PointerEventType::LEAVE
+            ) {
+                self.last_contact_inject = None;
+            }
+        }
+
+        Some(Ok(msg))
     }
 }
 
@@ -547,9 +752,7 @@ pub fn weylus_websocket_channel(
         WsWeylusSender {
             sender: sender_outbound,
         },
-        WsWeylusReceiver {
-            recv: receiver_inbound,
-        },
+        WsWeylusReceiver::new(receiver_inbound),
     )
 }
 
@@ -589,5 +792,80 @@ mod tests {
         assert_eq!(ev.tilt_x, 15);
         assert_eq!(ev.tilt_y, -20);
         assert_eq!(ev.timestamp, 123456000);
+    }
+
+    fn make_pen_event(
+        event_type: PointerEventType,
+        buttons: Button,
+        pressure: f64,
+        x: f64,
+        ts_ms: u64,
+    ) -> PointerEvent {
+        PointerEvent {
+            event_type,
+            pointer_id: 1,
+            timestamp: ts_ms * 1000,
+            is_primary: true,
+            pointer_type: PointerType::Pen,
+            button: if buttons.contains(Button::PRIMARY) {
+                Button::PRIMARY
+            } else {
+                Button::NONE
+            },
+            buttons,
+            x,
+            y: 0.5,
+            pressure,
+            tilt_x: 0,
+            tilt_y: 0,
+            twist: 0,
+            width: 0.0,
+            height: 0.0,
+        }
+    }
+
+    #[test]
+    fn test_coalesce_pending_hover_and_backlog() {
+        let mut q = VecDeque::new();
+        q.push_back(MessageInbound::PointerEvent(make_pen_event(
+            PointerEventType::MOVE,
+            Button::NONE,
+            0.0,
+            0.1,
+            1000,
+        )));
+        q.push_back(MessageInbound::PointerEvent(make_pen_event(
+            PointerEventType::MOVE,
+            Button::NONE,
+            0.0,
+            0.2,
+            1004,
+        )));
+        q.push_back(MessageInbound::PointerEvent(make_pen_event(
+            PointerEventType::MOVE,
+            Button::NONE,
+            0.0,
+            0.3,
+            1008,
+        )));
+        // Contact event stops hover coalescing
+        q.push_back(MessageInbound::PointerEvent(make_pen_event(
+            PointerEventType::DOWN,
+            Button::PRIMARY,
+            0.4,
+            0.3,
+            1012,
+        )));
+
+        WsWeylusReceiver::coalesce_pending(&mut q);
+        assert_eq!(q.len(), 2);
+        match &q[0] {
+            MessageInbound::PointerEvent(ev) => assert!((ev.x - 0.3).abs() < 1e-6),
+            _ => panic!("expected pointer event"),
+        }
+        match &q[1] {
+            MessageInbound::PointerEvent(ev) => assert_eq!(ev.event_type, PointerEventType::DOWN),
+            _ => panic!("expected down event"),
+        }
     }
 }

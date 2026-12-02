@@ -41,6 +41,9 @@ fn main() {
     log::setup_logging(sender);
 
     let conf = get_config();
+    if std::env::var("WEYLUS_LOG_LEVEL").is_err() {
+        log::set_log_level(conf.log_level);
+    }
 
     if let Some(shell) = conf.completions {
         generate(

@@ -51,8 +51,20 @@ fn main() {
     }
 
     if target_os == "windows" {
+        println!("cargo:rerun-if-changed=weylus.exe.manifest");
         println!("cargo:rustc-link-lib=dylib=ole32");
         println!("cargo:rustc-link-lib=dylib=shlwapi");
+        println!("cargo:rustc-link-lib=dylib=comctl32");
+        if let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") {
+            let manifest_path = Path::new(&manifest_dir).join("weylus.exe.manifest");
+            if manifest_path.exists() {
+                println!("cargo:rustc-link-arg-bin=weylus=/MANIFEST:EMBED");
+                println!(
+                    "cargo:rustc-link-arg-bin=weylus=/MANIFESTINPUT:{}",
+                    manifest_path.display()
+                );
+            }
+        }
     }
 }
 

@@ -17,6 +17,14 @@ struct PenStateTracker {
     in_contact: bool,
     barrel_down: bool,
     eraser_down: bool,
+    has_last: bool,
+    last_x: i32,
+    last_y: i32,
+    last_pressure: u32,
+    last_tilt_x: i32,
+    last_tilt_y: i32,
+    last_pointer_flags: u32,
+    last_pen_flags: u32,
 }
 
 pub struct WindowsInput {
@@ -25,6 +33,7 @@ pub struct WindowsInput {
     pointer_device_handle: *mut HSYNTHETICPOINTERDEVICE__,
     touch_device_handle: *mut HSYNTHETICPOINTERDEVICE__,
     multitouch_map: HashMap<i64, POINTER_TYPE_INFO>,
+    touch_buf: Vec<POINTER_TYPE_INFO>,
     pen_tracker: PenStateTracker,
     pub stylus_only: bool,
     pub orientation: u16,
@@ -34,13 +43,14 @@ pub struct WindowsInput {
 impl WindowsInput {
     pub fn new(capturable: Box<dyn Capturable>) -> Self {
         unsafe {
-            InitializeTouchInjection(5, TOUCH_FEEDBACK_DEFAULT);
+            InitializeTouchInjection(5, TOUCH_FEEDBACK_INDIRECT);
             Self {
                 capturable: capturable.clone(),
                 autopilot_device: AutoPilotDevice::new(capturable),
-                pointer_device_handle: CreateSyntheticPointerDevice(PT_PEN, 1, 1),
-                touch_device_handle: CreateSyntheticPointerDevice(PT_TOUCH, 5, 1),
+                pointer_device_handle: CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT),
+                touch_device_handle: CreateSyntheticPointerDevice(PT_TOUCH, 5, POINTER_FEEDBACK_INDIRECT),
                 multitouch_map: HashMap::new(),
+                touch_buf: Vec::with_capacity(5),
                 pen_tracker: PenStateTracker::default(),
                 stylus_only: false,
                 orientation: 0,
@@ -245,16 +255,43 @@ impl InputDevice for WindowsInput {
                 self.pen_tracker.barrel_down = has_secondary;
                 self.pen_tracker.eraser_down = has_eraser;
 
-                // Pressure calculation with sensitivity curve
+                // Pressure is already mapped by the frontend curve (gamma + min_pressure);
+                // keep linear mapping here to avoid double-gamma distortion.
                 let pressure_val = if self.pen_tracker.in_contact {
-                    let mut p = event.pressure.clamp(0.0, 1.0);
-                    if self.pressure_sensitivity > 0.0 && (self.pressure_sensitivity - 1.0).abs() > 0.01 {
-                        p = p.powf(1.0 / self.pressure_sensitivity);
-                    }
+                    let p = event.pressure.clamp(0.0, 1.0);
                     ((p * 1024.0).round() as u32).clamp(1, 1024)
                 } else {
                     0
                 };
+
+                let tilt_x = event.tilt_x.clamp(-90, 90);
+                let tilt_y = event.tilt_y.clamp(-90, 90);
+
+                // Deduplicate stationary UPDATE events with identical state
+                let is_pure_update = button_change_type == POINTER_CHANGE_NONE
+                    && (pointer_flags & POINTER_FLAG_UPDATE) != 0
+                    && !is_leave_event;
+                if is_pure_update
+                    && self.pen_tracker.has_last
+                    && self.pen_tracker.last_x == x
+                    && self.pen_tracker.last_y == y
+                    && self.pen_tracker.last_pressure == pressure_val
+                    && self.pen_tracker.last_tilt_x == tilt_x
+                    && self.pen_tracker.last_tilt_y == tilt_y
+                    && self.pen_tracker.last_pointer_flags == pointer_flags
+                    && self.pen_tracker.last_pen_flags == pen_flags
+                {
+                    return;
+                }
+
+                self.pen_tracker.has_last = !is_leave_event;
+                self.pen_tracker.last_x = x;
+                self.pen_tracker.last_y = y;
+                self.pen_tracker.last_pressure = pressure_val;
+                self.pen_tracker.last_tilt_x = tilt_x;
+                self.pen_tracker.last_tilt_y = tilt_y;
+                self.pen_tracker.last_pointer_flags = pointer_flags;
+                self.pen_tracker.last_pen_flags = pen_flags;
 
                 unsafe {
                     let mut pointer_type_info = POINTER_TYPE_INFO {
@@ -287,34 +324,59 @@ impl InputDevice for WindowsInput {
                             | PEN_MASK_TILT_Y,
                         pressure: pressure_val,
                         rotation: (event.twist as u32) % 360,
-                        tiltX: event.tilt_x.clamp(-90, 90),
-                        tiltY: event.tilt_y.clamp(-90, 90),
+                        tiltX: tilt_x,
+                        tiltY: tilt_y,
                     };
                     InjectSyntheticPointerInput(self.pointer_device_handle, &pointer_type_info, 1);
                 }
             }
             PointerType::Touch => {
-                let mut pointer_flags = match event.event_type {
-                    PointerEventType::DOWN => {
-                        POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN
-                    }
+                let is_active = self.multitouch_map.contains_key(&event.pointer_id);
+                let has_contact = event.buttons.contains(Button::PRIMARY) || event.pressure > 0.0;
+                let mut should_remove = false;
+
+                let (mut pointer_flags, button_change_type) = match event.event_type {
+                    PointerEventType::DOWN => (
+                        POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
+                        POINTER_CHANGE_FIRSTBUTTON_DOWN,
+                    ),
                     PointerEventType::MOVE | PointerEventType::OVER | PointerEventType::ENTER => {
-                        POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE
+                        if has_contact {
+                            if is_active {
+                                (
+                                    POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE,
+                                    POINTER_CHANGE_NONE,
+                                )
+                            } else {
+                                (
+                                    POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
+                                    POINTER_CHANGE_FIRSTBUTTON_DOWN,
+                                )
+                            }
+                        } else if is_active {
+                            should_remove = true;
+                            (POINTER_FLAG_UP, POINTER_CHANGE_FIRSTBUTTON_UP)
+                        } else {
+                            return;
+                        }
                     }
-                    PointerEventType::UP => POINTER_FLAG_UP,
+                    PointerEventType::UP => {
+                        if !is_active {
+                            return;
+                        }
+                        should_remove = true;
+                        (POINTER_FLAG_UP, POINTER_CHANGE_FIRSTBUTTON_UP)
+                    }
                     PointerEventType::CANCEL | PointerEventType::LEAVE | PointerEventType::OUT => {
-                        POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE | POINTER_FLAG_CANCELED
+                        if !is_active {
+                            return;
+                        }
+                        should_remove = true;
+                        (
+                            POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+                            POINTER_CHANGE_FIRSTBUTTON_UP,
+                        )
                     }
-                };
-                let button_change_type = match event.buttons {
-                    Button::PRIMARY => {
-                        pointer_flags |= POINTER_FLAG_INCONTACT;
-                        POINTER_CHANGE_FIRSTBUTTON_DOWN
-                    }
-                    Button::SECONDARY => POINTER_CHANGE_SECONDBUTTON_DOWN,
-                    Button::AUXILARY => POINTER_CHANGE_THIRDBUTTON_DOWN,
-                    Button::NONE => POINTER_CHANGE_NONE,
-                    _ => POINTER_CHANGE_NONE,
                 };
                 if event.is_primary {
                     pointer_flags |= POINTER_FLAG_PRIMARY;
@@ -332,37 +394,30 @@ impl InputDevice for WindowsInput {
                     pointer_touch_info.pointerInfo.pointerFlags = pointer_flags;
                     pointer_touch_info.pointerInfo.pointerId = (event.pointer_id.abs() % 5) as u32;
                     pointer_touch_info.pointerInfo.ptPixelLocation = POINT { x, y };
+                    pointer_touch_info.pointerInfo.ptPixelLocationRaw = POINT { x, y };
+                    pointer_touch_info.pointerInfo.historyCount = 1;
                     pointer_touch_info.touchFlags = TOUCH_FLAG_NONE;
                     pointer_touch_info.touchMask = TOUCH_MASK_PRESSURE;
-                    pointer_touch_info.pressure = (event.pressure * 1024f64) as u32;
+                    pointer_touch_info.pressure = ((event.pressure.clamp(0.0, 1.0)) * 1024f64) as u32;
                     pointer_touch_info.pointerInfo.ButtonChangeType = button_change_type;
 
                     *pointer_type_info.u.touchInfo_mut() = pointer_touch_info;
                     self.multitouch_map
                         .insert(event.pointer_id, pointer_type_info);
-                    let len = self.multitouch_map.len();
 
-                    let mut pointer_type_info_vec: Vec<POINTER_TYPE_INFO> = Vec::new();
+                    self.touch_buf.clear();
                     for (_i, info) in self.multitouch_map.iter() {
-                        pointer_type_info_vec.push(*info);
+                        self.touch_buf.push(*info);
                     }
-                    let b: Box<[POINTER_TYPE_INFO]> = pointer_type_info_vec.into_boxed_slice();
-                    let m: *mut POINTER_TYPE_INFO = Box::into_raw(b) as _;
 
-                    InjectSyntheticPointerInput(self.touch_device_handle, m, len as u32);
+                    InjectSyntheticPointerInput(
+                        self.touch_device_handle,
+                        self.touch_buf.as_ptr(),
+                        self.touch_buf.len() as u32,
+                    );
 
-                    match event.event_type {
-                        PointerEventType::DOWN
-                        | PointerEventType::MOVE
-                        | PointerEventType::OVER
-                        | PointerEventType::ENTER => {}
-
-                        PointerEventType::UP
-                        | PointerEventType::CANCEL
-                        | PointerEventType::LEAVE
-                        | PointerEventType::OUT => {
-                            self.multitouch_map.remove(&event.pointer_id);
-                        }
+                    if should_remove {
+                        self.multitouch_map.remove(&event.pointer_id);
                     }
                 }
             }

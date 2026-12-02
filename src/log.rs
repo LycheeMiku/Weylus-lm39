@@ -1,6 +1,12 @@
 use std::io::Write;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, OnceLock};
+use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::reload;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::config::LogLevel;
 
 struct GuiTracingWriter {
     gui_sender: mpsc::SyncSender<String>,
@@ -31,51 +37,70 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for GuiTracingWriterFactory {
     }
 }
 
-pub fn get_log_level() -> tracing::Level {
-    #[cfg(debug_assertions)]
-    let mut level = tracing::Level::DEBUG;
+static CURRENT_LOG_LEVEL: AtomicU8 = AtomicU8::new(2); // 0=Error, 1=Warn, 2=Info, 3=Debug, 4=Trace
+static RELOAD_HANDLE: OnceLock<Box<dyn Fn(LevelFilter) + Send + Sync>> = OnceLock::new();
 
-    #[cfg(not(debug_assertions))]
-    let mut level = tracing::Level::INFO;
-
+fn initial_log_level() -> LogLevel {
+    let mut level = LogLevel::default();
     if let Ok(var) = std::env::var("WEYLUS_LOG_LEVEL") {
-        let l: Result<tracing::Level, _> = var.parse();
-        if let Ok(l) = l {
-            level = l;
+        if let Ok(parsed) = var.parse::<tracing::Level>() {
+            level = LogLevel::from_tracing_level(parsed);
         }
     }
     level
 }
 
+pub fn get_log_level() -> tracing::Level {
+    let idx = CURRENT_LOG_LEVEL.load(Ordering::Relaxed) as i32;
+    LogLevel::from_index(idx).to_tracing_level()
+}
+
+pub fn set_log_level(level: LogLevel) {
+    CURRENT_LOG_LEVEL.store(level.to_index() as u8, Ordering::Relaxed);
+    let filter = LevelFilter::from_level(level.to_tracing_level());
+    if let Some(reload_fn) = RELOAD_HANDLE.get() {
+        reload_fn(filter);
+    }
+}
+
 pub fn setup_logging(sender: mpsc::SyncSender<String>) {
+    let initial = initial_log_level();
+    CURRENT_LOG_LEVEL.store(initial.to_index() as u8, Ordering::Relaxed);
+    let initial_filter = LevelFilter::from_level(initial.to_tracing_level());
+
+    let (filter_layer, reload_handle) = reload::Layer::new(initial_filter);
+    let _ = RELOAD_HANDLE.set(Box::new(move |new_filter| {
+        let _ = reload_handle.reload(new_filter);
+    }));
+
     if std::env::var("WEYLUS_LOG_JSON").is_ok() {
-        let logger = tracing_subscriber::fmt()
+        let console_layer = tracing_subscriber::fmt::Layer::default()
             .json()
-            .with_max_level(get_log_level())
-            .with_writer(std::io::stdout)
-            .finish()
-            .with(
-                tracing_subscriber::fmt::Layer::default()
-                    .with_ansi(false)
-                    .without_time()
-                    .with_target(false)
-                    .compact()
-                    .with_writer(GuiTracingWriterFactory { sender }),
-            );
-        tracing::subscriber::set_global_default(logger).expect("Failed to setup logger!");
+            .with_writer(std::io::stdout);
+        let gui_layer = tracing_subscriber::fmt::Layer::default()
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .compact()
+            .with_writer(GuiTracingWriterFactory { sender });
+        tracing_subscriber::registry()
+            .with(filter_layer)
+            .with(console_layer)
+            .with(gui_layer)
+            .init();
     } else {
-        let logger = tracing_subscriber::fmt()
-            .with_max_level(get_log_level())
-            .with_writer(std::io::stderr)
-            .finish()
-            .with(
-                tracing_subscriber::fmt::Layer::default()
-                    .with_ansi(false)
-                    .without_time()
-                    .with_target(false)
-                    .compact()
-                    .with_writer(GuiTracingWriterFactory { sender }),
-            );
-        tracing::subscriber::set_global_default(logger).expect("Failed to setup logger!");
+        let console_layer = tracing_subscriber::fmt::Layer::default()
+            .with_writer(std::io::stderr);
+        let gui_layer = tracing_subscriber::fmt::Layer::default()
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .compact()
+            .with_writer(GuiTracingWriterFactory { sender });
+        tracing_subscriber::registry()
+            .with(filter_layer)
+            .with(console_layer)
+            .with(gui_layer)
+            .init();
     }
 }

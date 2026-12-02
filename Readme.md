@@ -33,17 +33,17 @@
 - **稳定连接**：修复 iPadOS Safari WebSocket 快速断连问题，支持静默自动重连。
 - **手势防误触**：支持单指拖动平移视口、双指手势缩放，防止手掌触控产生多余划痕。
 
-### 5. 全新 Windows 原生 GUI
-- **纯净启动**：通过 Windows GUI 子系统运行，不再附带黑框命令行终端。
-- **一键扫码**：启动自动开启服务，大尺寸局域网二维码即开即扫。
-- **多样化 UI 主题**：内置 8 款视觉主题（Classic, Metro, Dark, Greybird 等），支持下拉即时切换并持久化保存。
-- **可折叠彩色日志**：内置 ANSI 分级高亮日志监控（Debug 蓝 / Info 绿 / Warn 橙 / Error 红），支持一键清空折叠，折叠状态下彻底释放渲染资源。
+### 5. 全新 Windows 原生 Win32 GUI
+- **纯原生 Win32 界面**：完全移除 FLTK 依赖，使用 Windows Common Controls v6 视觉样式与 PerMonitorV2 高分屏 DPI 感知，体积缩小近 30%。
+- **一键扫码**：启动自动开启服务，原生 GDI 矢量锐利二维码即开即扫。
+- **动态日志等级与可折叠彩色日志**：支持在界面下拉框实时热切换日志级别（`Error` / `Warn` / `Info` / `Debug` / `Trace`），内置原生 RichEdit 分级高亮日志，折叠时固定顶部布局且自动清空释放资源。
+- **iPad 端极简省电模式**：新增 `Eco Power Saver (Pure Black)` 与 `OLED Pure Black` 纯黑背景、1x 降采样 30fps 脏矩形预览、悬停态降频与零 GC 复用缓冲，显著降低 iPad 发热与耗电。
 
 ---
 
 ## 🚀 快速上手 (Windows)
 
-1. 前往 [Releases 页面](https://github.com/LycheeMiku/Weylus-lm39/releases) 下载最新版的预编译压缩包 `weylus-windows-x64-v1.0.2.zip`。
+1. 前往 [Releases 页面](https://github.com/LycheeMiku/Weylus-lm39/releases) 下载最新版的预编译压缩包 `weylus-windows-x64-v1.1.0.zip`。
 2. 解压并直接双击运行 `weylus.exe`。
 3. 确保 iPad / 平板与电脑连接在**同一局域网**（Wi-Fi 或通过 USB 数据线共享网络）。
 4. 在 iPad 上使用相机扫描客户端上的二维码，或在 Safari 中直接打开提示的地址（如 `http://192.168.x.x:1701`）。

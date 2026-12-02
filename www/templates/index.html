@@ -16,6 +16,7 @@
 
 <body>
     <main id="main">
+        <canvas id="bg_canvas"></canvas>
         <canvas id="tablet_canvas"></canvas>
         <div id="hud_overlay">
             <div class="hud-item" id="hud_monitor">DISP 1</div>
@@ -63,10 +64,12 @@
                         <option value="dots">Dot Matrix</option>
                         <option value="grid">Fine Grid</option>
                         <option value="blank">Plain Solid</option>
+                        <option value="oled">OLED Pure Black</option>
                     </select>
                 </label>
                 <label><input type="checkbox" id="enable_hud" checked /> <span>Show HUD Status</span></label>
                 <label><input type="checkbox" id="stroke_preview" checked /> <span>Pen Stroke Preview</span></label>
+                <label><input type="checkbox" id="eco_mode" /> <span>Eco Power Saver (Pure Black)</span></label>
             </section>
             <h3>Pressure Curve</h3>
             <section>

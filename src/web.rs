@@ -175,6 +175,14 @@ async fn serve(
                         let sender_ui_disconnect = sender_ui.clone();
                         let sender_ui_uinput = sender_ui.clone();
                         std::thread::spawn(move || {
+                            #[cfg(windows)]
+                            unsafe {
+                                const THREAD_PRIORITY_HIGHEST: i32 = 2;
+                                winapi::um::processthreadsapi::SetThreadPriority(
+                                    winapi::um::processthreadsapi::GetCurrentThread(),
+                                    THREAD_PRIORITY_HIGHEST,
+                                );
+                            }
                             let client = WeylusClientHandler::new(
                                 sender,
                                 receiver,
@@ -296,6 +304,26 @@ async fn run_server(
                     Ok((tcp, addr)) => {
                         if let Err(err) = tcp.set_nodelay(true) {
                             warn!("Failed to set TCP_NODELAY: {err}");
+                        }
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::io::AsRawSocket;
+                            const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
+                            let mut ack_freq: i32 = 1;
+                            let mut bytes_returned: u32 = 0;
+                            unsafe {
+                                winapi::um::winsock2::WSAIoctl(
+                                    tcp.as_raw_socket() as winapi::um::winsock2::SOCKET,
+                                    SIO_TCP_SET_ACK_FREQUENCY,
+                                    &mut ack_freq as *mut i32 as *mut _,
+                                    std::mem::size_of::<i32>() as u32,
+                                    std::ptr::null_mut(),
+                                    0,
+                                    &mut bytes_returned,
+                                    std::ptr::null_mut(),
+                                    None,
+                                );
+                            }
                         }
                         (tcp, addr)
                     }

@@ -1,3 +1,12 @@
+#[cfg(target_os = "windows")]
+#[path = "gui_win32.rs"]
+mod gui_win32;
+
+#[cfg(target_os = "windows")]
+pub use gui_win32::{get_input_area, run};
+
+#[cfg(not(target_os = "windows"))]
+mod fltk_gui {
 use std::cmp::min;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr};
@@ -19,7 +28,7 @@ use fltk::{
     window::Window,
 };
 
-use crate::config::{write_config, Config, ThemeType};
+use crate::config::{write_config, Config, LogLevel};
 use crate::protocol::{CustomInputAreas, Rect};
 use crate::web::Web2UiMessage;
 
@@ -174,7 +183,6 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
     let height = 24;
 
     let app = App::default().with_scheme(fltk::app::AppScheme::Gtk);
-    config.gui_theme.map(|th| th.apply());
 
     let initial_height = if config.enable_log { 536 } else { 304 };
     let mut wind = Window::default()
@@ -220,14 +228,14 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
         .with_label("Port");
     input_port.set_value(&config.web_port.to_string());
 
-    let mut choice_theme = Choice::default()
+    let mut choice_log_level = Choice::default()
         .with_pos(110, 106)
         .with_size(width, height)
-        .with_label("Theme");
-    for theme in ThemeType::themes() {
-        choice_theme.add_choice(&theme.name());
+        .with_label("Log Level");
+    for level in LogLevel::levels() {
+        choice_log_level.add_choice(level.name());
     }
-    choice_theme.set_value(config.gui_theme.unwrap_or_default().to_index());
+    choice_log_level.set_value(config.log_level.to_index());
 
     let check_auto_start = CheckButton::default()
         .with_pos(110, 136)
@@ -303,7 +311,7 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
         let mut input_access_code = input_access_code.clone();
         let mut input_bind_addr = input_bind_addr.clone();
         let mut input_port = input_port.clone();
-        let mut choice_theme = choice_theme.clone();
+        let mut choice_log_level = choice_log_level.clone();
         let mut check_auto_start = check_auto_start.clone();
         let mut check_enable_log = check_enable_log.clone();
         let mut but_toggle = but_toggle.clone();
@@ -319,7 +327,7 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
             input_access_code.resize(110, 16, 170, 24);
             input_bind_addr.resize(110, 46, 170, 24);
             input_port.resize(110, 76, 170, 24);
-            choice_theme.resize(110, 106, 170, 24);
+            choice_log_level.resize(110, 106, 170, 24);
             check_auto_start.resize(110, 136, 90, 22);
             check_enable_log.resize(205, 136, 85, 22);
             but_toggle.resize(110, 164, 170, 32);
@@ -429,16 +437,13 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
 
     {
         let config = config.clone();
-        let mut wind = wind.clone();
-        let mut reset_top = reset_top_widgets.clone();
-        choice_theme.set_callback(move |c| {
+        choice_log_level.set_callback(move |c| {
             let v = c.value();
             if v >= 0 {
-                ThemeType::from_index(v).apply();
-                config.lock().unwrap().gui_theme = Some(ThemeType::from_index(v));
+                let lvl = LogLevel::from_index(v);
+                crate::log::set_log_level(lvl);
+                config.lock().unwrap().log_level = lvl;
                 write_config(&config.lock().unwrap());
-                reset_top();
-                wind.redraw();
             }
         });
     }
@@ -525,7 +530,7 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
                     config.bind_address = bind_addr;
                     config.auto_start = check_auto_start.is_checked();
                     config.enable_log = check_enable_log.is_checked();
-                    config.gui_theme = Some(ThemeType::from_index(choice_theme.value()));
+                    config.log_level = LogLevel::from_index(choice_log_level.value());
 
                     let status_frame_clone = status_frame.clone();
 
@@ -1015,3 +1020,7 @@ pub fn get_full_workspace_rect() -> Rect {
     }
     rect
 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub use fltk_gui::{get_input_area, run};

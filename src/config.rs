@@ -6,65 +6,77 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 #[derive(clap::ValueEnum, Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeType {
-    Aero,
-    AquaClassic,
-    Blue,
-    Classic,
-    Dark,
-    Greybird,
-    HighContrast,
-    Metro,
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
 }
 
-const THEME_LIST: [ThemeType; 8] = [
-    ThemeType::Aero,
-    ThemeType::AquaClassic,
-    ThemeType::Blue,
-    ThemeType::Classic,
-    ThemeType::Dark,
-    ThemeType::Greybird,
-    ThemeType::HighContrast,
-    ThemeType::Metro,
+const LOG_LEVEL_LIST: [LogLevel; 5] = [
+    LogLevel::Error,
+    LogLevel::Warn,
+    LogLevel::Info,
+    LogLevel::Debug,
+    LogLevel::Trace,
 ];
 
-impl Default for ThemeType {
+impl Default for LogLevel {
     fn default() -> Self {
-        Self::Greybird
+        #[cfg(debug_assertions)]
+        {
+            Self::Debug
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Self::Info
+        }
     }
 }
 
-impl ThemeType {
-    pub fn apply(&self) {
-        let theme = match self {
-            ThemeType::Classic => fltk_theme::ThemeType::Classic,
-            ThemeType::Aero => fltk_theme::ThemeType::Aero,
-            ThemeType::Metro => fltk_theme::ThemeType::Metro,
-            ThemeType::AquaClassic => fltk_theme::ThemeType::AquaClassic,
-            ThemeType::Greybird => fltk_theme::ThemeType::Greybird,
-            ThemeType::Blue => fltk_theme::ThemeType::Blue,
-            ThemeType::Dark => fltk_theme::ThemeType::Dark,
-            ThemeType::HighContrast => fltk_theme::ThemeType::HighContrast,
-        };
-        let theme = fltk_theme::WidgetTheme::new(theme);
-        theme.apply();
-    }
-
-    pub fn name(&self) -> String {
-        format!("{self:?}")
+impl LogLevel {
+    pub fn name(&self) -> &'static str {
+        match self {
+            LogLevel::Error => "Error",
+            LogLevel::Warn => "Warn",
+            LogLevel::Info => "Info",
+            LogLevel::Debug => "Debug",
+            LogLevel::Trace => "Trace",
+        }
     }
 
     pub fn to_index(&self) -> i32 {
-        THEME_LIST.iter().position(|th| th == self).unwrap() as i32
+        LOG_LEVEL_LIST.iter().position(|l| l == self).unwrap_or(2) as i32
     }
 
     pub fn from_index(i: i32) -> Self {
-        let i = i.clamp(0, THEME_LIST.len() as i32 - 1) as usize;
-        THEME_LIST[i]
+        let i = i.clamp(0, LOG_LEVEL_LIST.len() as i32 - 1) as usize;
+        LOG_LEVEL_LIST[i]
     }
 
-    pub fn themes() -> &'static [ThemeType] {
-        &THEME_LIST
+    pub fn levels() -> &'static [LogLevel] {
+        &LOG_LEVEL_LIST
+    }
+
+    pub fn to_tracing_level(&self) -> tracing::Level {
+        match self {
+            LogLevel::Error => tracing::Level::ERROR,
+            LogLevel::Warn => tracing::Level::WARN,
+            LogLevel::Info => tracing::Level::INFO,
+            LogLevel::Debug => tracing::Level::DEBUG,
+            LogLevel::Trace => tracing::Level::TRACE,
+        }
+    }
+
+    pub fn from_tracing_level(level: tracing::Level) -> Self {
+        match level {
+            tracing::Level::ERROR => LogLevel::Error,
+            tracing::Level::WARN => LogLevel::Warn,
+            tracing::Level::INFO => LogLevel::Info,
+            tracing::Level::DEBUG => LogLevel::Debug,
+            tracing::Level::TRACE => LogLevel::Trace,
+        }
     }
 }
 
@@ -112,8 +124,9 @@ pub struct Config {
     #[arg(long, default_value = "true", help = "Enable log window in GUI.")]
     #[serde(default = "default_true")]
     pub enable_log: bool,
-    #[arg(long, help = "Gui Theme")]
-    pub gui_theme: Option<ThemeType>,
+    #[arg(long, default_value = "info", help = "Log level")]
+    #[serde(default)]
+    pub log_level: LogLevel,
     #[arg(long, help = "Run Weylus without gui and start immediately.")]
     #[serde(default)]
     pub no_gui: bool,
