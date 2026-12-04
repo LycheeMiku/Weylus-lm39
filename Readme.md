@@ -19,7 +19,7 @@
 - **全要素笔特性支持**：
   - 悬停检测（Hover）与笔尖落笔（Contact）
   - 平滑压感曲线（支持 1024 ~ 4096 级压感与压力灵敏度加权）
-  - 笔身倾斜角度（Tilt X/Y）
+  - 笔身倾斜角度（Tilt X/Y）与 Apple Pencil Pro 笔身旋转（Barrel Roll），支持可调灵敏度、平滑阻尼与死区防抖
   - 快捷切换：侧键功能与物理橡皮擦模式（Eraser）
 - **广泛的生产力软件适配**：完美兼容 Microsoft OneNote, Photoshop, Clip Studio Paint, Krita, Drawboard PDF 等所有支持 Windows Ink 的绘图与笔记应用。
 
@@ -43,7 +43,7 @@
 
 ## 🚀 快速上手 (Windows)
 
-1. 前往 [Releases 页面](https://github.com/LycheeMiku/Weylus-lm39/releases) 下载最新版的预编译压缩包 `weylus-windows-x64-v1.1.0.zip`。
+1. 前往 [Releases 页面](https://github.com/LycheeMiku/Weylus-lm39/releases) 下载最新版的预编译压缩包 `weylus-windows-x64-v1.1.1.zip`。
 2. 解压并直接双击运行 `weylus.exe`。
 3. 确保 iPad / 平板与电脑连接在**同一局域网**（Wi-Fi 或通过 USB 数据线共享网络）。
 4. 在 iPad 上使用相机扫描客户端上的二维码，或在 Safari 中直接打开提示的地址（如 `http://192.168.x.x:1701`）。

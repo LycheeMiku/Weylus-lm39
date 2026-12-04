@@ -62,10 +62,10 @@ const CFE_BOLD: DWORD = 0x0000_0001;
 const CF_UNICODETEXT_FMT: UINT = 13;
 
 // Logical client dimensions (at 96 DPI)
-const CLIENT_W: i32 = 660;
-const CLIENT_H_COMPACT: i32 = 294;
-const CLIENT_H_EXPANDED: i32 = 526;
-const CLIENT_H_MIN_EXPANDED: i32 = 420;
+const CLIENT_W: i32 = 560;
+const CLIENT_H_COMPACT: i32 = 308;
+const CLIENT_H_EXPANDED: i32 = 540;
+const CLIENT_H_MIN_EXPANDED: i32 = 434;
 
 #[repr(C)]
 struct CharRange {
@@ -438,15 +438,15 @@ impl AppState {
 
         mv(self.btn_toggle, 108, 178, 182, 32);
 
-        mv(self.sep_line, 16, 222, 274, 2);
-        mv(self.link_upstream, 16, 232, 286, 20);
-        mv(self.link_fork, 16, 254, 286, 20);
+        mv(self.sep_line, 16, 226, 274, 2);
+        mv(self.link_upstream, 16, 240, 286, 20);
+        mv(self.link_fork, 16, 264, 286, 20);
 
-        // Right column: pinned exact coordinates
-        mv(self.qr_canvas, 330, 18, 206, 206);
-        mv(self.edit_url, 330, 232, 232, 24);
-        mv(self.btn_copy, 568, 232, 76, 24);
-        mv(self.static_status, 330, 264, 314, 20);
+        // Right column: QR box flush with URL/Copy/Status right edge (x = 324..544, 16px right margin)
+        mv(self.qr_canvas, 324, 18, 220, 220);
+        mv(self.edit_url, 324, 246, 156, 24);
+        mv(self.btn_copy, 486, 246, 58, 24);
+        mv(self.static_status, 324, 276, 220, 20);
 
         self.layout_log_only();
     }
@@ -460,9 +460,9 @@ impl AppState {
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
         let x = scale(16, self.dpi);
-        let y = scale(296, self.dpi);
+        let y = scale(308, self.dpi);
         let w = (cw - scale(32, self.dpi)).max(scale(100, self.dpi));
-        let h = (ch - scale(312, self.dpi)).max(scale(60, self.dpi));
+        let h = (ch - scale(324, self.dpi)).max(scale(60, self.dpi));
         unsafe {
             MoveWindow(self.richedit_log, x, y, w, h, 1);
         }
@@ -1156,7 +1156,7 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            680,
+            580,
             560,
             null_mut(),
             null_mut(),

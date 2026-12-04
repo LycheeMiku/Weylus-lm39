@@ -66,6 +66,13 @@ class Settings {
     pressure_sensitivity: HTMLInputElement;
     gamma_out: HTMLOutputElement;
     min_pressure: HTMLInputElement;
+    rotation_sensitivity: HTMLInputElement;
+    rotation_sens_out: HTMLOutputElement;
+    tilt_sensitivity: HTMLInputElement;
+    tilt_sens_out: HTMLOutputElement;
+    angle_smoothing: HTMLInputElement;
+    angle_smooth_out: HTMLOutputElement;
+    debug_overlay_check: HTMLInputElement;
     settings_panel: HTMLElement;
     visible: boolean = true;
 
@@ -78,6 +85,10 @@ class Settings {
     ecoMode: boolean = false;
     minPressure: number = 0;
     gamma: number = 1.0;
+    rotationSensitivity: number = 0.35;
+    tiltSensitivity: number = 0.5;
+    angleSmoothing: number = 0.5;
+    debugOverlay: boolean = false;
 
     constructor(webSocket: WebSocket) {
         this.webSocket = webSocket;
@@ -93,6 +104,13 @@ class Settings {
         this.pressure_sensitivity = document.getElementById("pressure_sensitivity") as HTMLInputElement;
         this.gamma_out = document.getElementById("gamma_out") as HTMLOutputElement;
         this.min_pressure = document.getElementById("min_pressure") as HTMLInputElement;
+        this.rotation_sensitivity = document.getElementById("rotation_sensitivity") as HTMLInputElement;
+        this.rotation_sens_out = document.getElementById("rotation_sens_out") as HTMLOutputElement;
+        this.tilt_sensitivity = document.getElementById("tilt_sensitivity") as HTMLInputElement;
+        this.tilt_sens_out = document.getElementById("tilt_sens_out") as HTMLOutputElement;
+        this.angle_smoothing = document.getElementById("angle_smoothing") as HTMLInputElement;
+        this.angle_smooth_out = document.getElementById("angle_smooth_out") as HTMLOutputElement;
+        this.debug_overlay_check = document.getElementById("enable_debug_overlay") as HTMLInputElement;
         this.settings_panel = document.getElementById("settings");
 
         let btn_toggle = document.getElementById("btn_toggle_sidebar");
@@ -141,11 +159,53 @@ class Settings {
             };
         }
 
-        let debug_check = document.getElementById("enable_debug_overlay") as HTMLInputElement;
+        let debug_check = this.debug_overlay_check;
         if (debug_check) {
             debug_check.onchange = () => {
                 let dbg = document.getElementById("debug_overlay");
                 if (dbg) dbg.classList.toggle("hide", !debug_check.checked);
+                this.refreshCache();
+                this.save_settings();
+            };
+        }
+
+        const formatPct = (val: number) => `${Math.round(val * 100)}%`;
+
+        if (this.rotation_sensitivity) {
+            this.rotation_sensitivity.oninput = () => {
+                if (this.rotation_sens_out) {
+                    this.rotation_sens_out.value = formatPct(this.rotation_sensitivity.valueAsNumber || 0);
+                }
+                this.refreshCache();
+            };
+            this.rotation_sensitivity.onchange = () => {
+                this.refreshCache();
+                this.save_settings();
+            };
+        }
+
+        if (this.tilt_sensitivity) {
+            this.tilt_sensitivity.oninput = () => {
+                if (this.tilt_sens_out) {
+                    this.tilt_sens_out.value = formatPct(this.tilt_sensitivity.valueAsNumber || 0);
+                }
+                this.refreshCache();
+            };
+            this.tilt_sensitivity.onchange = () => {
+                this.refreshCache();
+                this.save_settings();
+            };
+        }
+
+        if (this.angle_smoothing) {
+            this.angle_smoothing.oninput = () => {
+                if (this.angle_smooth_out) {
+                    this.angle_smooth_out.value = formatPct(this.angle_smoothing.valueAsNumber || 0);
+                }
+                this.refreshCache();
+            };
+            this.angle_smoothing.onchange = () => {
+                this.refreshCache();
                 this.save_settings();
             };
         }
@@ -213,6 +273,26 @@ class Settings {
         this.ecoMode = this.eco_mode ? this.eco_mode.checked : false;
         this.minPressure = this.min_pressure ? (this.min_pressure.valueAsNumber || 0) : 0;
         this.gamma = this.pressure_sensitivity ? (this.pressure_sensitivity.valueAsNumber || 1.0) : 1.0;
+        this.rotationSensitivity = this.rotation_sensitivity
+            ? (isNaN(this.rotation_sensitivity.valueAsNumber) ? 0.35 : this.rotation_sensitivity.valueAsNumber)
+            : 0.35;
+        this.tiltSensitivity = this.tilt_sensitivity
+            ? (isNaN(this.tilt_sensitivity.valueAsNumber) ? 0.5 : this.tilt_sensitivity.valueAsNumber)
+            : 0.5;
+        this.angleSmoothing = this.angle_smoothing
+            ? (isNaN(this.angle_smoothing.valueAsNumber) ? 0.5 : this.angle_smoothing.valueAsNumber)
+            : 0.5;
+        this.debugOverlay = this.debug_overlay_check ? this.debug_overlay_check.checked : false;
+
+        if (this.rotation_sens_out) {
+            this.rotation_sens_out.value = `${Math.round(this.rotationSensitivity * 100)}%`;
+        }
+        if (this.tilt_sens_out) {
+            this.tilt_sens_out.value = `${Math.round(this.tiltSensitivity * 100)}%`;
+        }
+        if (this.angle_smooth_out) {
+            this.angle_smooth_out.value = `${Math.round(this.angleSmoothing * 100)}%`;
+        }
 
         document.body.classList.toggle("eco-mode", this.ecoMode);
         document.body.classList.toggle("oled-bg", this.canvasBg === "oled");
@@ -312,6 +392,9 @@ class Settings {
             pressure_curve_preset: this.pressure_curve_preset.value,
             pressure_sensitivity: this.pressure_sensitivity.value,
             min_pressure: this.min_pressure.value,
+            rotation_sensitivity: this.rotation_sensitivity ? this.rotation_sensitivity.value : "0.35",
+            tilt_sensitivity: this.tilt_sensitivity ? this.tilt_sensitivity.value : "0.5",
+            angle_smoothing: this.angle_smoothing ? this.angle_smoothing.value : "0.5",
             lefty: (document.getElementById("lefty") as HTMLInputElement)?.checked || false,
         };
         localStorage.setItem("weylus_tablet_settings", JSON.stringify(data));
@@ -346,6 +429,15 @@ class Settings {
                 this.gamma_out.value = data.pressure_sensitivity;
             }
             if (data.min_pressure !== undefined) this.min_pressure.value = data.min_pressure;
+            if (data.rotation_sensitivity !== undefined && this.rotation_sensitivity) {
+                this.rotation_sensitivity.value = data.rotation_sensitivity;
+            }
+            if (data.tilt_sensitivity !== undefined && this.tilt_sensitivity) {
+                this.tilt_sensitivity.value = data.tilt_sensitivity;
+            }
+            if (data.angle_smoothing !== undefined && this.angle_smoothing) {
+                this.angle_smoothing.value = data.angle_smoothing;
+            }
         } catch (_) {}
     }
 }
@@ -818,10 +910,145 @@ function pointerTypeToByte(t: string): number {
     }
 }
 
+const BINARY_EVENT_BYTES = 20;
+const TWIST_DISABLED = 0xFFFF;
+
+class PenAngleFilter {
+    hasSeenTwist: boolean = false;
+    hasTwistAnchor: boolean = false;
+    hasTwistOutput: boolean = false;
+    lastRawTwist: number = 0;
+    unwrappedRawTwist: number = 0;
+    anchorRawTwist: number = 0;
+    targetTwist: number = 0;
+    smoothedTwist: number = 0;
+
+    hasTiltAnchor: boolean = false;
+    smoothedTiltX: number = 0;
+    smoothedTiltY: number = 0;
+
+    lastTimeMs: number = 0;
+
+    onLeave() {
+        // Keep smoothedTwist across lifts to avoid sudden brush angle snaps on touch-down
+        this.hasTwistAnchor = false;
+        this.hasTiltAnchor = false;
+        this.lastTimeMs = 0;
+    }
+
+    process(
+        rawTwist: number,
+        rawTiltX: number,
+        rawTiltY: number,
+        timeMs: number,
+        rotationSensitivity: number,
+        tiltSensitivity: number,
+        angleSmoothing: number
+    ): { twist: number; tiltX: number; tiltY: number } {
+        let dtMs = this.lastTimeMs > 0 ? Math.max(0.5, Math.min(100, timeMs - this.lastTimeMs)) : 0;
+        this.lastTimeMs = timeMs;
+
+        // 1. Barrel Roll (twist) with unwrapped shortest-angle delta + hysteresis deadband + EMA
+        let outTwist = TWIST_DISABLED;
+        if (rotationSensitivity <= 0.001) {
+            this.hasTwistAnchor = false;
+        } else {
+            let normRaw = ((rawTwist % 360) + 360) % 360;
+            if (!this.hasSeenTwist && normRaw !== 0) {
+                this.hasSeenTwist = true;
+            }
+            if (this.hasSeenTwist) {
+                if (!this.hasTwistAnchor) {
+                    this.lastRawTwist = normRaw;
+                    this.unwrappedRawTwist = normRaw;
+                    this.anchorRawTwist = normRaw;
+                    if (!this.hasTwistOutput) {
+                        this.targetTwist = normRaw;
+                        this.smoothedTwist = normRaw;
+                        this.hasTwistOutput = true;
+                    }
+                    this.hasTwistAnchor = true;
+                } else {
+                    let delta = ((normRaw - this.lastRawTwist + 540) % 360) - 180;
+                    this.lastRawTwist = normRaw;
+                    this.unwrappedRawTwist += delta;
+
+                    let deadband = angleSmoothing <= 0.001 ? 0 : (0.5 + angleSmoothing * 2.5);
+                    let diff = this.unwrappedRawTwist - this.anchorRawTwist;
+                    if (Math.abs(diff) > deadband) {
+                        let moved = diff > 0 ? (diff - deadband) : (diff + deadband);
+                        this.anchorRawTwist += moved;
+                        this.targetTwist += moved * rotationSensitivity;
+                    }
+                }
+
+                let tauTwist = angleSmoothing * 60.0;
+                if (tauTwist <= 0.5 || dtMs <= 0) {
+                    this.smoothedTwist = this.targetTwist;
+                } else {
+                    let alpha = 1.0 - Math.exp(-dtMs / tauTwist);
+                    this.smoothedTwist += (this.targetTwist - this.smoothedTwist) * alpha;
+                }
+
+                outTwist = Math.round(this.smoothedTwist) % 360;
+                if (outTwist < 0) outTwist += 360;
+            }
+        }
+
+        // 2. Tilt (tiltX, tiltY) with time-normalized EMA + radial soft deadzone + sensitivity scaling
+        let outTiltX = 0;
+        let outTiltY = 0;
+        if (tiltSensitivity <= 0.001) {
+            this.hasTiltAnchor = false;
+            this.smoothedTiltX = 0;
+            this.smoothedTiltY = 0;
+        } else {
+            let rx = Math.max(-90, Math.min(90, rawTiltX));
+            let ry = Math.max(-90, Math.min(90, rawTiltY));
+            if (!this.hasTiltAnchor) {
+                this.smoothedTiltX = rx;
+                this.smoothedTiltY = ry;
+                this.hasTiltAnchor = true;
+            } else {
+                let tauTilt = angleSmoothing * 40.0;
+                if (tauTilt <= 0.5 || dtMs <= 0) {
+                    this.smoothedTiltX = rx;
+                    this.smoothedTiltY = ry;
+                } else {
+                    let alpha = 1.0 - Math.exp(-dtMs / tauTilt);
+                    this.smoothedTiltX += (rx - this.smoothedTiltX) * alpha;
+                    this.smoothedTiltY += (ry - this.smoothedTiltY) * alpha;
+                }
+            }
+
+            let sx = this.smoothedTiltX;
+            let sy = this.smoothedTiltY;
+            let tiltDeadzone = angleSmoothing <= 0.001 ? 0 : (1.0 + angleSmoothing * 2.0);
+            let mag = Math.hypot(sx, sy);
+            if (mag <= tiltDeadzone) {
+                sx = 0;
+                sy = 0;
+            } else if (tiltDeadzone > 0) {
+                let scale = (mag - tiltDeadzone) / mag;
+                sx *= scale;
+                sy *= scale;
+            }
+
+            outTiltX = Math.max(-90, Math.min(90, Math.round(sx * tiltSensitivity)));
+            outTiltY = Math.max(-90, Math.min(90, Math.round(sy * tiltSensitivity)));
+        }
+
+        return { twist: outTwist, tiltX: outTiltX, tiltY: outTiltY };
+    }
+}
+
 class PointerHandler {
     webSocket: WebSocket;
     canvas: HTMLCanvasElement;
     hud: HudOverlay;
+    angleFilter: PenAngleFilter;
+    debugOverlayEl: HTMLElement | null;
+    lastDebugUpdateMs: number = 0;
     txBuf: ArrayBuffer;
     txBytes: Uint8Array;
     txView: DataView;
@@ -833,12 +1060,15 @@ class PointerHandler {
     lastSentQp: number = -1;
     lastSentTx: number = 999;
     lastSentTy: number = 999;
+    lastSentTwist: number = -1;
 
     constructor(webSocket: WebSocket) {
         this.webSocket = webSocket;
         this.canvas = document.getElementById("tablet_canvas") as HTMLCanvasElement;
         this.hud = new HudOverlay();
-        this.txBuf = new ArrayBuffer(32 * 18);
+        this.angleFilter = new PenAngleFilter();
+        this.debugOverlayEl = document.getElementById("debug_overlay");
+        this.txBuf = new ArrayBuffer(32 * BINARY_EVENT_BYTES);
         this.txBytes = new Uint8Array(this.txBuf);
         this.txView = new DataView(this.txBuf);
 
@@ -893,9 +1123,13 @@ class PointerHandler {
         let ar = tabletEngine.activeRect;
         let minP = settings.minPressure;
         let gamma = settings.gamma;
+        let rotSens = settings.rotationSensitivity;
+        let tiltSens = settings.tiltSensitivity;
+        let angleSmooth = settings.angleSmoothing;
         let evTypeByte = eventTypeToByte(eventType);
         let previewActive = settings.isStrokePreviewActive();
         let hudActive = settings.isHudActive();
+        let debugActive = settings.debugOverlay && this.debugOverlayEl !== null;
 
         // Collect coalesced events for active contact moves; hover only needs latest point
         let rawEvents: PointerEvent[] = [];
@@ -909,9 +1143,10 @@ class PointerHandler {
         }
 
         let count = rawEvents.length;
-        this.ensureTxCapacity(count * 18);
+        this.ensureTxCapacity(count * BINARY_EVENT_BYTES);
         let view = this.txView;
         let written = 0;
+        let isLeave = eventType === "pointerleave" || eventType === "pointerout" || eventType === "pointercancel";
 
         for (let i = 0; i < count; i++) {
             let ev = rawEvents[i];
@@ -942,7 +1177,7 @@ class PointerHandler {
                 if (evButtons & 32) state = "eraser";
                 else if (evButtons & 2) state = "barrel";
                 else if (isContact) state = "contact";
-                else if (eventType === "pointerleave" || eventType === "pointerout" || eventType === "pointercancel") state = "idle";
+                else if (isLeave) state = "idle";
                 this.hud.update(evPointerType, state, pressure, normX, normY);
             }
 
@@ -954,11 +1189,42 @@ class PointerHandler {
                 }
             }
 
+            let rawTiltX = (typeof ev.tiltX === "number" ? ev.tiltX : event.tiltX) || 0;
+            let rawTiltY = (typeof ev.tiltY === "number" ? ev.tiltY : event.tiltY) || 0;
+            let rawTwist = (typeof ev.twist === "number" ? ev.twist : (typeof event.twist === "number" ? event.twist : 0)) || 0;
+
+            let tx = 0;
+            let ty = 0;
+            let outTwist = TWIST_DISABLED;
+            if (evPointerType === "pen") {
+                let filtered = this.angleFilter.process(
+                    rawTwist,
+                    rawTiltX,
+                    rawTiltY,
+                    ev.timeStamp || nowMs,
+                    rotSens,
+                    tiltSens,
+                    angleSmooth
+                );
+                tx = filtered.tiltX;
+                ty = filtered.tiltY;
+                outTwist = filtered.twist;
+                if (isLeave && i === count - 1) {
+                    this.angleFilter.onLeave();
+                }
+            }
+
+            if (debugActive && i === count - 1 && nowMs - this.lastDebugUpdateMs >= 100) {
+                this.lastDebugUpdateMs = nowMs;
+                let twistStr = outTwist === TWIST_DISABLED ? "OFF" : `${outTwist}°`;
+                this.debugOverlayEl.textContent =
+                    `Twist: ${Math.round(rawTwist)}° → ${twistStr} (${Math.round(rotSens * 100)}%) | ` +
+                    `Tilt: (${Math.round(rawTiltX)},${Math.round(rawTiltY)}) → (${tx},${ty}) (${Math.round(tiltSens * 100)}%)`;
+            }
+
             let qx = Math.max(0, Math.min(65535, Math.round(normX * 65535)));
             let qy = Math.max(0, Math.min(65535, Math.round(normY * 65535)));
             let qp = Math.max(0, Math.min(65535, Math.round(pressure * 65535)));
-            let tx = Math.max(-128, Math.min(127, Math.round(ev.tiltX || 0)));
-            let ty = Math.max(-128, Math.min(127, Math.round(ev.tiltY || 0)));
             let buttonsByte = evButtons & 0xFF;
 
             // Deduplicate identical / sub-noise hover or static move events
@@ -967,14 +1233,16 @@ class PointerHandler {
                     if (Math.abs(qx - this.lastSentQx) <= 3 &&
                         Math.abs(qy - this.lastSentQy) <= 3 &&
                         tx === this.lastSentTx &&
-                        ty === this.lastSentTy) {
+                        ty === this.lastSentTy &&
+                        outTwist === this.lastSentTwist) {
                         continue;
                     }
                 } else if (qx === this.lastSentQx &&
                            qy === this.lastSentQy &&
                            qp === this.lastSentQp &&
                            tx === this.lastSentTx &&
-                           ty === this.lastSentTy) {
+                           ty === this.lastSentTy &&
+                           outTwist === this.lastSentTwist) {
                     continue;
                 }
             }
@@ -984,7 +1252,7 @@ class PointerHandler {
             else if (btn === 1) btn = 2;
             let buttonBit = btn < 0 ? 0 : 1 << btn;
 
-            let offset = written * 18;
+            let offset = written * BINARY_EVENT_BYTES;
             view.setUint8(offset + 0, evTypeByte);
             view.setUint8(offset + 1, pointerTypeToByte(evPointerType));
             view.setUint16(offset + 2, ev.pointerId & 0xFFFF, true);
@@ -995,7 +1263,8 @@ class PointerHandler {
             view.setUint16(offset + 10, qp, true);
             view.setInt8(offset + 12, tx);
             view.setInt8(offset + 13, ty);
-            view.setUint32(offset + 14, Math.round(ev.timeStamp) & 0xFFFFFFFF, true);
+            view.setUint16(offset + 14, outTwist & 0xFFFF, true);
+            view.setUint32(offset + 16, Math.round(ev.timeStamp) & 0xFFFFFFFF, true);
 
             this.lastSentType = evTypeByte;
             this.lastSentButtons = buttonsByte;
@@ -1004,6 +1273,7 @@ class PointerHandler {
             this.lastSentQp = qp;
             this.lastSentTx = tx;
             this.lastSentTy = ty;
+            this.lastSentTwist = outTwist;
             written++;
         }
 
@@ -1011,7 +1281,7 @@ class PointerHandler {
             if (isPureHoverMove) {
                 this.lastHoverSentMs = nowMs;
             }
-            this.webSocket.send(new Uint8Array(this.txBuf, 0, written * 18));
+            this.webSocket.send(new Uint8Array(this.txBuf, 0, written * BINARY_EVENT_BYTES));
         }
     }
 }

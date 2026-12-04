@@ -88,6 +88,18 @@
                     <input type="range" id="min_pressure" min="0" max="0.3" step="0.01" value="0" />
                 </label>
             </section>
+            <h3>Rotation &amp; Tilt</h3>
+            <section>
+                <label>Rotation Sensitivity: <output id="rotation_sens_out">35%</output>
+                    <input type="range" id="rotation_sensitivity" min="0" max="1.5" step="0.05" value="0.35" />
+                </label>
+                <label>Tilt Sensitivity: <output id="tilt_sens_out">50%</output>
+                    <input type="range" id="tilt_sensitivity" min="0" max="1.5" step="0.05" value="0.5" />
+                </label>
+                <label>Angle Smoothing: <output id="angle_smooth_out">50%</output>
+                    <input type="range" id="angle_smoothing" min="0" max="1" step="0.05" value="0.5" />
+                </label>
+            </section>
             <section id="system_section">
                 <button id="fullscreen">Toggle Fullscreen</button>
                 <label id="leftylabel"><input type="checkbox" id="lefty" /> <span>Swap Panel Side</span></label>

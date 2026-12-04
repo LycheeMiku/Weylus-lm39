@@ -23,6 +23,7 @@ struct PenStateTracker {
     last_pressure: u32,
     last_tilt_x: i32,
     last_tilt_y: i32,
+    last_rotation: i32,
     last_pointer_flags: u32,
     last_pen_flags: u32,
 }
@@ -66,6 +67,29 @@ impl WindowsInput {
             270 => (orig_y, 1.0 - orig_x),
             _ => (orig_x, orig_y),
         }
+    }
+
+    fn transform_tilt(&self, tilt_x: i32, tilt_y: i32) -> (i32, i32) {
+        transform_tilt_for_orientation(tilt_x, tilt_y, self.orientation)
+    }
+}
+
+fn transform_tilt_for_orientation(tilt_x: i32, tilt_y: i32, orientation: u16) -> (i32, i32) {
+    let tx = tilt_x.clamp(-90, 90);
+    let ty = tilt_y.clamp(-90, 90);
+    match orientation {
+        90 => (-ty, tx),
+        180 => (-tx, -ty),
+        270 => (ty, -tx),
+        _ => (tx, ty),
+    }
+}
+
+fn map_pen_rotation(twist: i32, orientation: u16) -> Option<u32> {
+    if twist < 0 {
+        None
+    } else {
+        Some(((twist as u32) + (orientation as u32)) % 360)
     }
 }
 
@@ -168,6 +192,15 @@ impl InputDevice for WindowsInput {
                     pen_flags |= PEN_FLAG_ERASER | PEN_FLAG_INVERTED;
                 }
 
+                let (tilt_x, tilt_y) = self.transform_tilt(event.tilt_x, event.tilt_y);
+                let mapped_rotation = map_pen_rotation(event.twist, self.orientation);
+                let rotation_val = mapped_rotation.unwrap_or(0);
+                let tracked_rotation = mapped_rotation.map(|r| r as i32).unwrap_or(-1);
+                let mut pen_mask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+                if mapped_rotation.is_some() {
+                    pen_mask |= PEN_MASK_ROTATION;
+                }
+
                 if is_leave_event {
                     // Pen completely leaves the tablet detection area
                     if self.pen_tracker.in_contact {
@@ -197,11 +230,11 @@ impl InputDevice for WindowsInput {
                                     ButtonChangeType: POINTER_CHANGE_FIRSTBUTTON_UP,
                                 },
                                 penFlags: pen_flags,
-                                penMask: PEN_MASK_PRESSURE,
+                                penMask: pen_mask,
                                 pressure: 0,
-                                rotation: (event.twist as u32) % 360,
-                                tiltX: event.tilt_x.clamp(-90, 90),
-                                tiltY: event.tilt_y.clamp(-90, 90),
+                                rotation: rotation_val,
+                                tiltX: tilt_x,
+                                tiltY: tilt_y,
                             };
                             InjectSyntheticPointerInput(self.pointer_device_handle, &p_info, 1);
                         }
@@ -264,9 +297,6 @@ impl InputDevice for WindowsInput {
                     0
                 };
 
-                let tilt_x = event.tilt_x.clamp(-90, 90);
-                let tilt_y = event.tilt_y.clamp(-90, 90);
-
                 // Deduplicate stationary UPDATE events with identical state
                 let is_pure_update = button_change_type == POINTER_CHANGE_NONE
                     && (pointer_flags & POINTER_FLAG_UPDATE) != 0
@@ -278,6 +308,7 @@ impl InputDevice for WindowsInput {
                     && self.pen_tracker.last_pressure == pressure_val
                     && self.pen_tracker.last_tilt_x == tilt_x
                     && self.pen_tracker.last_tilt_y == tilt_y
+                    && self.pen_tracker.last_rotation == tracked_rotation
                     && self.pen_tracker.last_pointer_flags == pointer_flags
                     && self.pen_tracker.last_pen_flags == pen_flags
                 {
@@ -290,6 +321,7 @@ impl InputDevice for WindowsInput {
                 self.pen_tracker.last_pressure = pressure_val;
                 self.pen_tracker.last_tilt_x = tilt_x;
                 self.pen_tracker.last_tilt_y = tilt_y;
+                self.pen_tracker.last_rotation = tracked_rotation;
                 self.pen_tracker.last_pointer_flags = pointer_flags;
                 self.pen_tracker.last_pen_flags = pen_flags;
 
@@ -318,12 +350,9 @@ impl InputDevice for WindowsInput {
                             ButtonChangeType: button_change_type,
                         },
                         penFlags: pen_flags,
-                        penMask: PEN_MASK_PRESSURE
-                            | PEN_MASK_ROTATION
-                            | PEN_MASK_TILT_X
-                            | PEN_MASK_TILT_Y,
+                        penMask: pen_mask,
                         pressure: pressure_val,
-                        rotation: (event.twist as u32) % 360,
+                        rotation: rotation_val,
                         tiltX: tilt_x,
                         tiltY: tilt_y,
                     };
@@ -475,5 +504,28 @@ impl InputDevice for WindowsInput {
 
     fn device_type(&self) -> InputDeviceType {
         InputDeviceType::WindowsInput
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transform_tilt_for_orientation() {
+        assert_eq!(transform_tilt_for_orientation(20, -10, 0), (20, -10));
+        assert_eq!(transform_tilt_for_orientation(20, -10, 90), (10, 20));
+        assert_eq!(transform_tilt_for_orientation(20, -10, 180), (-20, 10));
+        assert_eq!(transform_tilt_for_orientation(20, -10, 270), (-10, -20));
+        assert_eq!(transform_tilt_for_orientation(120, -120, 0), (90, -90));
+    }
+
+    #[test]
+    fn test_map_pen_rotation() {
+        assert_eq!(map_pen_rotation(-1, 0), None);
+        assert_eq!(map_pen_rotation(-1, 90), None);
+        assert_eq!(map_pen_rotation(45, 0), Some(45));
+        assert_eq!(map_pen_rotation(350, 90), Some(80));
+        assert_eq!(map_pen_rotation(0, 270), Some(270));
     }
 }

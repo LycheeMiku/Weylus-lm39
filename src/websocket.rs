@@ -598,6 +598,8 @@ impl WeylusSender for WsWeylusSender {
     }
 }
 
+const BINARY_POINTER_EVENT_SIZE: usize = 20;
+
 fn decode_binary_pointer_event(chunk: &[u8]) -> PointerEvent {
     let event_type = match chunk[0] {
         1 => PointerEventType::DOWN,
@@ -624,7 +626,13 @@ fn decode_binary_pointer_event(chunk: &[u8]) -> PointerEvent {
     let pressure = (u16::from_le_bytes([chunk[10], chunk[11]]) as f64) / 65535.0;
     let tilt_x = (chunk[12] as i8) as i32;
     let tilt_y = (chunk[13] as i8) as i32;
-    let timestamp_ms = u32::from_le_bytes([chunk[14], chunk[15], chunk[16], chunk[17]]) as u64;
+    let twist_raw = u16::from_le_bytes([chunk[14], chunk[15]]);
+    let twist = if twist_raw <= 359 {
+        twist_raw as i32
+    } else {
+        -1
+    };
+    let timestamp_ms = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]) as u64;
 
     PointerEvent {
         event_type,
@@ -639,7 +647,7 @@ fn decode_binary_pointer_event(chunk: &[u8]) -> PointerEvent {
         pressure,
         tilt_x,
         tilt_y,
-        twist: 0,
+        twist,
         width: 0.0,
         height: 0.0,
     }
@@ -691,8 +699,8 @@ pub fn weylus_websocket_channel(
                     },
                     OpCode::Binary => {
                         let payload = &frame.payload;
-                        if payload.len() % 18 == 0 && !payload.is_empty() {
-                            for chunk in payload.chunks_exact(18) {
+                        if payload.len() % BINARY_POINTER_EVENT_SIZE == 0 && !payload.is_empty() {
+                            for chunk in payload.chunks_exact(BINARY_POINTER_EVENT_SIZE) {
                                 let event = decode_binary_pointer_event(chunk);
                                 if let Err(err) = sender_inbound.send(MessageInbound::PointerEvent(event)).await {
                                     warn!("Failed to forward binary pointer event to WeylusClientHandler: {err}.");
@@ -762,7 +770,7 @@ mod tests {
 
     #[test]
     fn test_decode_binary_pointer_event() {
-        let mut chunk = [0u8; 18];
+        let mut chunk = [0u8; BINARY_POINTER_EVENT_SIZE];
         chunk[0] = 3; // MOVE
         chunk[1] = 1; // Pen
         chunk[2] = 42; // pointer_id = 42
@@ -777,8 +785,10 @@ mod tests {
         chunk[10..12].copy_from_slice(&p_u16.to_le_bytes());
         chunk[12] = 15; // tilt_x = 15
         chunk[13] = (-20i8) as u8; // tilt_y = -20
+        let twist_u16 = 275u16;
+        chunk[14..16].copy_from_slice(&twist_u16.to_le_bytes());
         let ts_u32 = 123456u32;
-        chunk[14..18].copy_from_slice(&ts_u32.to_le_bytes());
+        chunk[16..20].copy_from_slice(&ts_u32.to_le_bytes());
 
         let ev = decode_binary_pointer_event(&chunk);
         assert_eq!(ev.event_type, PointerEventType::MOVE);
@@ -791,7 +801,13 @@ mod tests {
         assert!((ev.pressure - 0.75).abs() < 0.001);
         assert_eq!(ev.tilt_x, 15);
         assert_eq!(ev.tilt_y, -20);
+        assert_eq!(ev.twist, 275);
         assert_eq!(ev.timestamp, 123456000);
+
+        // Disabled / unsupported twist sentinel (0xFFFF) decodes to -1
+        chunk[14..16].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let ev_disabled = decode_binary_pointer_event(&chunk);
+        assert_eq!(ev_disabled.twist, -1);
     }
 
     fn make_pen_event(

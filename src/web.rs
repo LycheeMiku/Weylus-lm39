@@ -52,6 +52,7 @@ fn response_from_str(s: &str, content_type: &str) -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", content_type)
+        .header("cache-control", "no-cache, no-store, must-revalidate")
         .body(s.to_string().into())
         .unwrap()
 }
