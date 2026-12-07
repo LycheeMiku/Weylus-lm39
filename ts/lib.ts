@@ -59,6 +59,8 @@ class Settings {
     lock_aspect_ratio: HTMLInputElement;
     orientation_select: HTMLSelectElement;
     canvas_bg_select: HTMLSelectElement;
+    hover_rate_select: HTMLSelectElement;
+    contact_rate_select: HTMLSelectElement;
     enable_hud: HTMLInputElement;
     stroke_preview: HTMLInputElement;
     eco_mode: HTMLInputElement;
@@ -80,6 +82,10 @@ class Settings {
     stylusOnly: boolean = true;
     lockAspectRatio: boolean = true;
     canvasBg: string = "dots";
+    hoverRateHz: number = 0;
+    hoverIntervalMs: number = 0;
+    contactRateHz: number = 0;
+    contactIntervalMs: number = 0;
     enableHud: boolean = true;
     strokePreview: boolean = true;
     ecoMode: boolean = false;
@@ -97,6 +103,8 @@ class Settings {
         this.lock_aspect_ratio = document.getElementById("lock_aspect_ratio") as HTMLInputElement;
         this.orientation_select = document.getElementById("orientation") as HTMLSelectElement;
         this.canvas_bg_select = document.getElementById("canvas_bg") as HTMLSelectElement;
+        this.hover_rate_select = document.getElementById("hover_rate") as HTMLSelectElement;
+        this.contact_rate_select = document.getElementById("contact_rate") as HTMLSelectElement;
         this.enable_hud = document.getElementById("enable_hud") as HTMLInputElement;
         this.stroke_preview = document.getElementById("stroke_preview") as HTMLInputElement;
         this.eco_mode = document.getElementById("eco_mode") as HTMLInputElement;
@@ -235,6 +243,18 @@ class Settings {
         this.lock_aspect_ratio.onchange = auto_sync;
         this.orientation_select.onchange = auto_sync;
         this.canvas_bg_select.onchange = auto_sync;
+        if (this.hover_rate_select) {
+            this.hover_rate_select.onchange = () => {
+                this.refreshCache();
+                this.save_settings();
+            };
+        }
+        if (this.contact_rate_select) {
+            this.contact_rate_select.onchange = () => {
+                this.refreshCache();
+                this.save_settings();
+            };
+        }
         this.enable_hud.onchange = () => {
             this.refreshCache();
             this.save_settings();
@@ -268,6 +288,10 @@ class Settings {
         this.stylusOnly = this.stylus_only ? this.stylus_only.checked : true;
         this.lockAspectRatio = this.lock_aspect_ratio ? this.lock_aspect_ratio.checked : true;
         this.canvasBg = this.canvas_bg_select ? this.canvas_bg_select.value : "dots";
+        this.hoverRateHz = this.hover_rate_select ? (Number(this.hover_rate_select.value) || 0) : 0;
+        this.hoverIntervalMs = this.hoverRateHz > 0 ? (1000.0 / this.hoverRateHz) * 0.85 : 0;
+        this.contactRateHz = this.contact_rate_select ? (Number(this.contact_rate_select.value) || 0) : 0;
+        this.contactIntervalMs = this.contactRateHz > 0 ? (1000.0 / this.contactRateHz) * 0.85 : 0;
         this.enableHud = this.enable_hud ? this.enable_hud.checked : true;
         this.strokePreview = this.stroke_preview ? this.stroke_preview.checked : true;
         this.ecoMode = this.eco_mode ? this.eco_mode.checked : false;
@@ -386,6 +410,8 @@ class Settings {
             lock_aspect_ratio: this.lock_aspect_ratio.checked,
             orientation: this.orientation_select.value,
             canvas_bg: this.canvas_bg_select.value,
+            hover_rate: this.hover_rate_select ? this.hover_rate_select.value : "0",
+            contact_rate: this.contact_rate_select ? this.contact_rate_select.value : "0",
             enable_hud: this.enable_hud.checked,
             stroke_preview: this.stroke_preview.checked,
             eco_mode: this.eco_mode ? this.eco_mode.checked : false,
@@ -418,6 +444,12 @@ class Settings {
             if (data.lock_aspect_ratio !== undefined) this.lock_aspect_ratio.checked = data.lock_aspect_ratio;
             if (data.orientation !== undefined) this.orientation_select.value = data.orientation;
             if (data.canvas_bg !== undefined) this.canvas_bg_select.value = data.canvas_bg;
+            if (data.hover_rate !== undefined && this.hover_rate_select) {
+                this.hover_rate_select.value = String(data.hover_rate);
+            }
+            if (data.contact_rate !== undefined && this.contact_rate_select) {
+                this.contact_rate_select.value = String(data.contact_rate);
+            }
             if (data.enable_hud !== undefined) this.enable_hud.checked = data.enable_hud;
             if (data.stroke_preview !== undefined) this.stroke_preview.checked = data.stroke_preview;
             if (data.eco_mode !== undefined && this.eco_mode) this.eco_mode.checked = data.eco_mode;
@@ -1053,10 +1085,16 @@ class PointerHandler {
     angleFilter: PenAngleFilter;
     debugOverlayEl: HTMLElement | null;
     lastDebugUpdateMs: number = 0;
+    rateWindowStartMs: number = 0;
+    rateEventCount: number = 0;
+    currentRateHz: number = 0;
     txBuf: ArrayBuffer;
     txBytes: Uint8Array;
     txView: DataView;
     lastHoverSentMs: number = 0;
+    pendingHoverEvent: PointerEvent | null = null;
+    hoverFlushTimer: any = null;
+    lastContactSentTs: number = 0;
     lastSentType: number = -1;
     lastSentButtons: number = -1;
     lastSentQx: number = -1;
@@ -1099,6 +1137,14 @@ class PointerHandler {
         }
     }
 
+    clearPendingHover() {
+        this.pendingHoverEvent = null;
+        if (this.hoverFlushTimer !== null) {
+            clearTimeout(this.hoverFlushTimer);
+            this.hoverFlushTimer = null;
+        }
+    }
+
     onPointer(event: PointerEvent, eventType: string) {
         // Palm rejection / Stylus only mode filter (using cached primitive)
         if (settings.stylusOnly && event.pointerType !== "pen") {
@@ -1113,13 +1159,35 @@ class PointerHandler {
             event.pressure === 0 &&
             this.lastSentButtons === 0;
 
-        // Throttle pure hover moves to ~40Hz to save Wi-Fi radio battery (contact stays full 240Hz)
+        // Configurable hover rate limiting with trailing-edge flush (default 0 = Native Full refresh rate)
         if (isPureHoverMove) {
-            if (nowMs - this.lastHoverSentMs < 25) {
-                return;
+            let hoverInterval = settings.hoverIntervalMs;
+            if (hoverInterval > 0) {
+                let elapsed = nowMs - this.lastHoverSentMs;
+                if (elapsed < hoverInterval) {
+                    this.pendingHoverEvent = event;
+                    if (this.hoverFlushTimer === null) {
+                        let delay = Math.max(1, Math.ceil(hoverInterval - elapsed));
+                        this.hoverFlushTimer = setTimeout(() => {
+                            this.hoverFlushTimer = null;
+                            let pending = this.pendingHoverEvent;
+                            this.pendingHoverEvent = null;
+                            if (pending) {
+                                this.onPointer(pending, "pointermove");
+                            }
+                        }, delay);
+                    }
+                    return;
+                }
             }
             if ((this.webSocket.bufferedAmount || 0) > 8192) {
                 return;
+            }
+            this.clearPendingHover();
+        } else {
+            this.clearPendingHover();
+            if (!isMove) {
+                this.lastContactSentTs = 0;
             }
         }
 
@@ -1130,6 +1198,7 @@ class PointerHandler {
         let rotSens = settings.rotationSensitivity;
         let tiltSens = settings.tiltSensitivity;
         let angleSmooth = settings.angleSmoothing;
+        let contactInterval = settings.contactIntervalMs;
         let evTypeByte = eventTypeToByte(eventType);
         let previewActive = settings.isStrokePreviewActive();
         let hudActive = settings.isHudActive();
@@ -1218,11 +1287,20 @@ class PointerHandler {
                 }
             }
 
+            let evTs = ev.timeStamp || nowMs;
+            if (isMove && isContact && contactInterval > 0 && this.lastContactSentTs > 0) {
+                let dtContact = evTs - this.lastContactSentTs;
+                if (dtContact >= 0 && dtContact < contactInterval) {
+                    continue;
+                }
+            }
+
             if (debugActive && i === count - 1 && nowMs - this.lastDebugUpdateMs >= 100) {
                 this.lastDebugUpdateMs = nowMs;
                 let twistStr = outTwist === TWIST_DISABLED ? "OFF" : `${outTwist}°`;
+                let modeStr = isContact ? "Draw" : "Hover";
                 this.debugOverlayEl.textContent =
-                    `Twist: ${Math.round(rawTwist)}° → ${twistStr} (${Math.round(rotSens * 100)}%) | ` +
+                    `${modeStr} ${this.currentRateHz} Hz | Twist: ${Math.round(rawTwist)}° → ${twistStr} (${Math.round(rotSens * 100)}%) | ` +
                     `Tilt: (${Math.round(rawTiltX)},${Math.round(rawTiltY)}) → (${tx},${ty}) (${Math.round(tiltSens * 100)}%)`;
             }
 
@@ -1234,8 +1312,8 @@ class PointerHandler {
             // Deduplicate identical / sub-noise hover or static move events
             if (isMove && evTypeByte === this.lastSentType && buttonsByte === this.lastSentButtons) {
                 if (buttonsByte === 0 && qp === 0) {
-                    if (Math.abs(qx - this.lastSentQx) <= 3 &&
-                        Math.abs(qy - this.lastSentQy) <= 3 &&
+                    if (Math.abs(qx - this.lastSentQx) <= 1 &&
+                        Math.abs(qy - this.lastSentQy) <= 1 &&
                         tx === this.lastSentTx &&
                         ty === this.lastSentTy &&
                         outTwist === this.lastSentTwist) {
@@ -1249,6 +1327,10 @@ class PointerHandler {
                            outTwist === this.lastSentTwist) {
                     continue;
                 }
+            }
+
+            if (isContact) {
+                this.lastContactSentTs = evTs;
             }
 
             let btn = ev.button;
@@ -1284,6 +1366,19 @@ class PointerHandler {
         if (written > 0 && this.webSocket.readyState === WebSocket.OPEN) {
             if (isPureHoverMove) {
                 this.lastHoverSentMs = nowMs;
+            }
+            if (debugActive) {
+                if (this.rateWindowStartMs === 0) {
+                    this.rateWindowStartMs = nowMs;
+                    this.rateEventCount = 0;
+                }
+                this.rateEventCount += written;
+                let span = nowMs - this.rateWindowStartMs;
+                if (span >= 500) {
+                    this.currentRateHz = Math.round((this.rateEventCount * 1000) / span);
+                    this.rateWindowStartMs = nowMs;
+                    this.rateEventCount = 0;
+                }
             }
             this.webSocket.send(new Uint8Array(this.txBuf, 0, written * BINARY_EVENT_BYTES));
         }

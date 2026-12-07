@@ -37,13 +37,13 @@
 - **纯原生 Win32 界面**：完全移除 FLTK 依赖，使用 Windows Common Controls v6 视觉样式与 PerMonitorV2 高分屏 DPI 感知，体积缩小近 30%。
 - **一键扫码**：启动自动开启服务，原生 GDI 矢量锐利二维码即开即扫。
 - **动态日志等级与可折叠彩色日志**：支持在界面下拉框实时热切换日志级别（`Error` / `Warn` / `Info` / `Debug` / `Trace`），内置原生 RichEdit 分级高亮日志，折叠时固定顶部布局且自动清空释放资源。
-- **iPad 端极简省电模式**：新增 `Eco Power Saver (Pure Black)` 与 `OLED - Solid / Dot Matrix / Grid` 纯黑背景、1x 降采样 30fps 脏矩形预览、悬停态降频与零 GC 复用缓冲，显著降低 iPad 发热与耗电。
+- **iPad 端极简省电与可调刷新率**：支持 `Eco Power Saver (Pure Black)` 与 `OLED - Solid / Dot Matrix / Grid` 纯黑背景、1x 降采样 30fps 脏矩形预览、零 GC 复用缓冲，并可在侧边栏自由调节悬停刷新率（`Hover Rate`）与书写刷新率（`Writing Rate`）。
 
 ---
 
 ## 🚀 快速上手 (Windows)
 
-1. 前往 [Releases 页面](https://github.com/LycheeMiku/Weylus-lm39/releases) 下载最新版的预编译压缩包 `weylus-windows-x64-v1.1.2.zip`。
+1. 前往 [Releases 页面](https://github.com/LycheeMiku/Weylus-lm39/releases) 下载最新版的预编译压缩包 `weylus-windows-x64-v1.1.3.zip`。
 2. 解压并直接双击运行 `weylus.exe`。
 3. 确保 iPad / 平板与电脑连接在**同一局域网**（Wi-Fi 或通过 USB 数据线共享网络）。
 4. 在 iPad 上使用相机扫描客户端上的二维码，或在 Safari 中直接打开提示的地址。
