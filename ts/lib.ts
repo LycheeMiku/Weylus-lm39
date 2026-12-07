@@ -295,7 +295,8 @@ class Settings {
         }
 
         document.body.classList.toggle("eco-mode", this.ecoMode);
-        document.body.classList.toggle("oled-bg", this.canvasBg === "oled");
+        let isOledBg = this.canvasBg === "oled" || this.canvasBg === "oled_dots" || this.canvasBg === "oled_grid";
+        document.body.classList.toggle("oled-bg", isOledBg);
 
         let hud = document.getElementById("hud_overlay");
         if (hud) {
@@ -654,15 +655,18 @@ class TabletEngine {
 
         // 2. Draw Background Pattern inside active area (cached once to static bg_canvas)
         let bg = settings ? settings.canvasBg : "dots";
-        if (bg === "dots" || bg === "grid") {
+        let isDots = bg === "dots" || bg === "oled_dots";
+        let isGrid = bg === "grid" || bg === "oled_grid";
+        let isOledPattern = bg === "oled_dots" || bg === "oled_grid";
+        if (isDots || isGrid) {
             let step = 32;
             ctx.save();
             ctx.beginPath();
             ctx.rect(ar.x, ar.y, ar.w, ar.h);
             ctx.clip();
 
-            if (bg === "dots") {
-                ctx.fillStyle = "rgba(160, 160, 160, 0.25)";
+            if (isDots) {
+                ctx.fillStyle = isOledPattern ? "rgba(160, 160, 160, 0.20)" : "rgba(160, 160, 160, 0.25)";
                 let r = 1.5;
                 let size = 3;
                 for (let x = ar.x + (step / 2); x < ar.x + ar.w; x += step) {
@@ -670,8 +674,8 @@ class TabletEngine {
                         ctx.fillRect(x - r, y - r, size, size);
                     }
                 }
-            } else if (bg === "grid") {
-                ctx.strokeStyle = "rgba(160, 160, 160, 0.12)";
+            } else if (isGrid) {
+                ctx.strokeStyle = isOledPattern ? "rgba(160, 160, 160, 0.10)" : "rgba(160, 160, 160, 0.12)";
                 ctx.lineWidth = 1;
                 ctx.beginPath();
                 for (let x = ar.x; x <= ar.x + ar.w; x += step) {
