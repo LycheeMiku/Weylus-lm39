@@ -534,7 +534,7 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
 
                     let status_frame_clone = status_frame.clone();
 
-                    if !weylus.start(&config, move |message| match message {
+                    if let Err(err) = weylus.start(&config, move |message| match message {
                         Web2UiMessage::UInputInaccessible => awake_callback(move || {
                             let w = 500;
                             let h = 300;
@@ -572,6 +572,10 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
                             });
                         }
                     }) {
+                        fltk::dialog::alert_default(&format!(
+                            "Failed to start Weylus server:\n{}",
+                            err
+                        ));
                         return Ok(());
                     }
                     is_server_running.store(true, std::sync::atomic::Ordering::SeqCst);

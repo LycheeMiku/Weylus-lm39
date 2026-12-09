@@ -25,7 +25,7 @@ use crate::websocket::{weylus_websocket_channel, WeylusClientConfig, WeylusClien
 #[derive(Debug)]
 pub enum WebStartUpMessage {
     Start,
-    Error,
+    Error(String),
 }
 
 pub enum Web2UiMessage {
@@ -270,6 +270,22 @@ pub fn run(
     std::thread::spawn(move || run_server(context, sender_ui, sender_startup, notify_shutdown))
 }
 
+fn format_bind_error(addr: SocketAddr, err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::AddrInUse => format!(
+            "Port {} is already in use ({}).\nPlease change the port (e.g. 17010) and try again.",
+            addr.port(),
+            err
+        ),
+        std::io::ErrorKind::PermissionDenied => format!(
+            "Port {} is reserved or blocked by the system ({}).\nPlease change the port (e.g. 17010) and try again.",
+            addr.port(),
+            err
+        ),
+        _ => format!("Failed to bind {}: {}", addr, err),
+    }
+}
+
 #[tokio::main]
 async fn run_server(
     context: Context<'static>,
@@ -282,13 +298,14 @@ async fn run_server(
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(err) => {
-            error!("Failed to bind to socket: {err}.");
-            sender_startup.send(WebStartUpMessage::Error).unwrap();
+            let msg = format_bind_error(addr, &err);
+            error!("{msg}");
+            let _ = sender_startup.send(WebStartUpMessage::Error(msg));
             return;
         }
     };
 
-    sender_startup.send(WebStartUpMessage::Start).unwrap();
+    let _ = sender_startup.send(WebStartUpMessage::Start);
 
     let context = Arc::new(context);
 
@@ -405,5 +422,21 @@ async fn run_server(
                 semaphore_websocket_shutdown.add_permits(num_clients.load(Ordering::Relaxed));
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn test_format_bind_error_messages() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 17010);
+        let in_use = std::io::Error::new(std::io::ErrorKind::AddrInUse, "address in use");
+        assert!(format_bind_error(addr, &in_use).contains("already in use"));
+
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "os error 10013");
+        assert!(format_bind_error(addr, &denied).contains("reserved or blocked"));
     }
 }

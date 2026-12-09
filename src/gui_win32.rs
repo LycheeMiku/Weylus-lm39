@@ -263,6 +263,14 @@ fn confirm_dialog(hwnd: HWND, title: &str, message: &str) -> bool {
     }
 }
 
+fn show_error_dialog(hwnd: HWND, title: &str, message: &str) {
+    let t = to_wide(title);
+    let m = to_wide(message);
+    unsafe {
+        MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
 fn get_lan_ip(bind_addr: IpAddr) -> IpAddr {
     if !bind_addr.is_unspecified() {
         return bind_addr;
@@ -303,6 +311,7 @@ enum StatusKind {
     Stopped,
     Running,
     Connected(String),
+    Error(String),
 }
 
 struct AppState {
@@ -475,6 +484,7 @@ impl AppState {
             StatusKind::Connected(addr) => {
                 (format!("● Connected: {}", addr), RGB(22, 163, 74))
             }
+            StatusKind::Error(msg) => (format!("● Error: {}", msg), RGB(220, 38, 38)),
         };
         self.status_color = color;
         set_window_text(self.static_status, &text);
@@ -670,14 +680,20 @@ impl AppState {
             let bind_addr: IpAddr = match bind_str.trim().parse() {
                 Ok(ip) => ip,
                 Err(err) => {
-                    error!("Invalid bind address '{}': {}", bind_str, err);
+                    let msg = format!("Invalid bind address '{}': {}", bind_str, err);
+                    error!("{}", msg);
+                    self.set_status(StatusKind::Error("Invalid bind address".to_string()));
+                    show_error_dialog(self.hwnd, "Cannot Start Server", &msg);
                     return;
                 }
             };
             let web_port: u16 = match port_str.trim().parse() {
                 Ok(p) => p,
                 Err(err) => {
-                    error!("Invalid port '{}': {}", port_str, err);
+                    let msg = format!("Invalid port '{}': {}", port_str, err);
+                    error!("{}", msg);
+                    self.set_status(StatusKind::Error("Invalid port".to_string()));
+                    show_error_dialog(self.hwnd, "Cannot Start Server", &msg);
                     return;
                 }
             };
@@ -703,7 +719,7 @@ impl AppState {
             let hwnd_val = self.hwnd as usize;
             let status_queue = self.status_queue.clone();
 
-            if !self.weylus.start(&self.config, move |msg| match msg {
+            if let Err(err_msg) = self.weylus.start(&self.config, move |msg| match msg {
                 Web2UiMessage::ClientConnected(client_info) => {
                     if let Ok(mut q) = status_queue.lock() {
                         q.push_back(StatusKind::Connected(client_info));
@@ -718,6 +734,15 @@ impl AppState {
                 }
                 Web2UiMessage::UInputInaccessible => {}
             }) {
+                self.set_status(StatusKind::Error(format!(
+                    "Port {} unavailable",
+                    self.config.web_port
+                )));
+                show_error_dialog(
+                    self.hwnd,
+                    "Cannot Start Server",
+                    &format!("Failed to start Weylus server:\n\n{}", err_msg),
+                );
                 return;
             }
 

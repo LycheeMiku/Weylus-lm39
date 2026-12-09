@@ -88,12 +88,15 @@ fn main() {
 
     if conf.no_gui {
         let mut weylus = crate::weylus::Weylus::new();
-        weylus.start(&conf, |msg| match msg {
+        if let Err(err) = weylus.start(&conf, |msg| match msg {
             web::Web2UiMessage::UInputInaccessible => {
                 warn!(std::include_str!("strings/uinput_error.txt"))
             }
             _ => {}
-        });
+        }) {
+            tracing::error!("Failed to start server: {}", err);
+            return;
+        }
         #[cfg(unix)]
         {
             let mut signals = Signals::new(TERM_SIGNALS).unwrap();

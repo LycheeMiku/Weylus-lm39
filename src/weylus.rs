@@ -24,7 +24,9 @@ impl Weylus {
         &mut self,
         config: &Config,
         mut on_web_message: impl FnMut(Web2UiMessage) + Send + 'static,
-    ) -> bool {
+    ) -> Result<(), String> {
+        // Fresh shutdown notifier each start so any stale permit from an earlier stop cannot leak
+        self.notify_shutdown = Arc::new(tokio::sync::Notify::new());
         let encoder_options = EncoderOptions {
             #[cfg(target_os = "linux")]
             try_vaapi: config.try_vaapi,
@@ -76,18 +78,19 @@ impl Weylus {
 
         match receiver_startup.blocking_recv() {
             Ok(WebStartUpMessage::Start) => (),
-            Ok(WebStartUpMessage::Error) => {
+            Ok(WebStartUpMessage::Error(msg)) => {
                 if web_thread.join().is_err() {
                     error!("Webserver thread panicked.");
                 }
-                return false;
+                return Err(msg);
             }
             Err(err) => {
-                error!("Error communicating with webserver thread: {}", err);
+                let msg = format!("Error communicating with webserver thread: {}", err);
+                error!("{}", msg);
                 if web_thread.join().is_err() {
                     error!("Webserver thread panicked.");
                 }
-                return false;
+                return Err(msg);
             }
         }
         self.web_thread = Some(web_thread);
@@ -96,7 +99,7 @@ impl Weylus {
                 on_web_message(msg);
             }
         });
-        true
+        Ok(())
     }
 
     pub fn stop(&mut self) {

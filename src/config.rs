@@ -91,7 +91,7 @@ pub struct Config {
     pub access_code: Option<String>,
     #[arg(long, default_value = "0.0.0.0", help = "Bind address")]
     pub bind_address: IpAddr,
-    #[arg(long, default_value = "1701", help = "Web port")]
+    #[arg(long, default_value = "17010", help = "Web port")]
     pub web_port: u16,
     #[cfg(target_os = "linux")]
     #[arg(
