@@ -251,7 +251,7 @@ struct Context<'a> {
 }
 
 pub fn run(
-    sender_ui: tokio::sync::mpsc::Sender<Web2UiMessage>,
+    mut on_web_message: impl FnMut(Web2UiMessage) + Send + 'static,
     sender_startup: oneshot::Sender<WebStartUpMessage>,
     notify_shutdown: Arc<tokio::sync::Notify>,
     web_server_config: WebServerConfig,
@@ -267,7 +267,24 @@ pub fn run(
         weylus_client_config,
         templates,
     };
-    std::thread::spawn(move || run_server(context, sender_ui, sender_startup, notify_shutdown))
+    std::thread::spawn(move || {
+        // Single-threaded Tokio event loop: zero worker pool overhead for LAN tablet IO
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("Failed to build single-threaded Tokio runtime");
+        rt.block_on(async move {
+            let (sender_ui, mut receiver_ui) = mpsc::channel::<Web2UiMessage>(64);
+            let ui_task = tokio::spawn(async move {
+                while let Some(msg) = receiver_ui.recv().await {
+                    on_web_message(msg);
+                }
+            });
+            run_server(context, sender_ui, sender_startup, notify_shutdown).await;
+            let _ = ui_task.await;
+        });
+    })
 }
 
 fn format_bind_error(addr: SocketAddr, err: &std::io::Error) -> String {
@@ -286,7 +303,6 @@ fn format_bind_error(addr: SocketAddr, err: &std::io::Error) -> String {
     }
 }
 
-#[tokio::main]
 async fn run_server(
     context: Context<'static>,
     sender_ui: tokio::sync::mpsc::Sender<Web2UiMessage>,

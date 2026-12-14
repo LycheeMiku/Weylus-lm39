@@ -3,8 +3,8 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::sync::{mpsc, Arc};
-use std::thread::{spawn, JoinHandle};
+use std::sync::Arc;
+use std::thread::spawn;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::channel;
 use tracing::{debug, error, trace, warn};
@@ -15,22 +15,6 @@ use crate::protocol::{
     Button, ClientConfiguration, KeyboardEvent, MessageInbound, MessageOutbound, PointerEvent,
     PointerEventType, PointerType, WeylusReceiver, WeylusSender, WheelEvent,
 };
-
-#[allow(dead_code)]
-struct VideoConfig {
-    capturable: Box<dyn Capturable>,
-    capture_cursor: bool,
-    max_width: usize,
-    max_height: usize,
-    frame_rate: f64,
-}
-
-enum VideoCommands {
-    Start(VideoConfig),
-    Pause,
-    Resume,
-    Restart,
-}
 
 fn send_message<S>(sender: &mut S, message: MessageOutbound)
 where
@@ -44,19 +28,19 @@ where
 pub struct WeylusClientHandler<S, R, FnUInput> {
     sender: S,
     receiver: Option<R>,
-    video_sender: mpsc::Sender<VideoCommands>,
     input_device: Option<Box<dyn InputDevice>>,
     capturables: Vec<Box<dyn Capturable>>,
+    #[allow(dead_code)]
     on_uinput_inaccessible: FnUInput,
     config: WeylusClientConfig,
     #[cfg(target_os = "linux")]
     capture_cursor: bool,
     client_name: Option<String>,
-    video_thread: JoinHandle<()>,
 }
 
 #[derive(Clone, Copy)]
 pub struct WeylusClientConfig {
+    #[allow(dead_code)]
     pub encoder_options: crate::video::EncoderOptions,
     #[cfg(target_os = "linux")]
     pub wayland_support: bool,
@@ -74,16 +58,9 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         R: WeylusReceiver,
         S: WeylusSender + Clone + Send + Sync + 'static,
     {
-        let (video_sender, video_receiver) = mpsc::channel::<VideoCommands>();
-        let video_thread = {
-            let sender = sender.clone();
-            spawn(move || handle_video(video_receiver, sender, config.encoder_options))
-        };
-
         Self {
             sender,
             receiver: Some(receiver),
-            video_sender,
             input_device: None,
             capturables: vec![],
             on_uinput_inaccessible,
@@ -91,7 +68,6 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             #[cfg(target_os = "linux")]
             capture_cursor: false,
             client_name: None,
-            video_thread,
         }
     }
 
@@ -111,15 +87,9 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                         MessageInbound::KeyboardEvent(event) => self.process_keyboard_event(&event),
                         MessageInbound::GetCapturableList => self.send_capturable_list(),
                         MessageInbound::Config(config) => self.update_config(config),
-                        MessageInbound::PauseVideo => {
-                            let _ = self.video_sender.send(VideoCommands::Pause);
-                        }
-                        MessageInbound::ResumeVideo => {
-                            let _ = self.video_sender.send(VideoCommands::Resume);
-                        }
-                        MessageInbound::RestartVideo => {
-                            let _ = self.video_sender.send(VideoCommands::Restart);
-                        }
+                        MessageInbound::PauseVideo
+                        | MessageInbound::ResumeVideo
+                        | MessageInbound::RestartVideo => {}
                         MessageInbound::ChooseCustomInputAreas => {
                             let (sender, receiver) = std::sync::mpsc::channel();
                             crate::gui::get_input_area(self.config.no_gui, sender);
@@ -142,10 +112,6 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                     ));
                 }
             }
-        }
-        drop(self.video_sender);
-        if let Err(err) = self.video_thread.join() {
-            warn!("Failed to join video thread: {err:?}");
         }
     }
 
@@ -314,41 +280,13 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                 d.update_tablet_config(config.stylus_only, config.orientation, config.pressure_sensitivity);
             }
 
-            if config.tablet_mode {
-                // Pure graphics tablet mode: no screen capture loop, no video stream encoding
-                self.send_message(MessageOutbound::ConfigOk);
-            } else {
-                self.video_sender
-                    .send(VideoCommands::Start(VideoConfig {
-                        capturable,
-                        capture_cursor: config.capture_cursor,
-                        max_width: config.max_width,
-                        max_height: config.max_height,
-                        frame_rate: config.frame_rate,
-                    }))
-                    .unwrap();
-            }
+            // Pure graphics tablet mode: confirm config immediately without spawning any video thread
+            self.send_message(MessageOutbound::ConfigOk);
         } else {
             error!("Got invalid id for capturable: {}", config.capturable_id);
             self.send_message(MessageOutbound::ConfigError(
                 "Invalid id for capturable!".to_string(),
             ));
-        }
-    }
-}
-
-fn handle_video<S: WeylusSender + Clone + 'static>(
-    receiver: mpsc::Receiver<VideoCommands>,
-    mut sender: S,
-    _encoder_options: crate::video::EncoderOptions,
-) {
-    // In tablet mode, video capturing and encoding is stripped to save CPU/GPU and network bandwidth.
-    while let Ok(cmd) = receiver.recv() {
-        match cmd {
-            VideoCommands::Start(_) => {
-                send_message(&mut sender, MessageOutbound::ConfigOk);
-            }
-            _ => {}
         }
     }
 }
@@ -574,7 +512,6 @@ impl WeylusReceiver for WsWeylusReceiver {
 
 pub enum WsMessage {
     Frame(Frame<'static>),
-    Video(Vec<u8>),
     MessageOutbound(MessageOutbound),
 }
 
@@ -593,8 +530,8 @@ impl WeylusSender for WsWeylusSender {
             .blocking_send(WsMessage::MessageOutbound(message))
     }
 
-    fn send_video(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.sender.blocking_send(WsMessage::Video(bytes.to_vec()))
+    fn send_video(&mut self, _bytes: &[u8]) -> Result<(), Self::Error> {
+        Ok(())
     }
 }
 
@@ -732,14 +669,6 @@ pub fn weylus_websocket_channel(
                             break;
                         }
                         warn!("Failed to send frame: {err}");
-                    }
-                }
-                WsMessage::Video(data) => {
-                    if let Err(err) = tx.write_frame(Frame::binary(data.into())).await {
-                        if let WebSocketError::ConnectionClosed = err {
-                            break;
-                        }
-                        warn!("Failed to send video frame: {err}");
                     }
                 }
                 WsMessage::MessageOutbound(msg) => {

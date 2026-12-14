@@ -55,7 +55,7 @@ body.eco-mode main#main {
     background: #000000;
 }
 
-body.eco-mode #hud_overlay {
+body.eco-mode #hud_overlay:not(.disconnected-force) {
     display: none !important;
 }
 
@@ -64,6 +64,11 @@ body.eco-mode .sidebar-toggle-btn {
     border-color: rgba(60, 60, 60, 0.5);
     color: rgba(160, 160, 160, 0.7);
     box-shadow: none;
+}
+
+body.drawing .sidebar-toggle-btn {
+    pointer-events: none;
+    opacity: 0.28;
 }
 
 main#main {
@@ -99,25 +104,55 @@ canvas#tablet_canvas {
 
 #hud_overlay {
     position: absolute;
-    top: 14px;
-    left: 14px;
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    left: calc(8px + env(safe-area-inset-left, 0px));
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     background: var(--hud-bg);
     border: 1px solid var(--border-color);
-    border-radius: 8px;
-    padding: 6px 12px;
+    border-radius: 7px;
+    padding: 5px 10px;
     font-size: 11px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     pointer-events: none;
     z-index: 10;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
     contain: layout style paint;
 }
 
-#hud_overlay.hide {
+body.lefty #hud_overlay {
+    left: auto;
+    right: calc(8px + env(safe-area-inset-right, 0px));
+}
+
+#hud_overlay.status-only,
+#hud_overlay.disconnected-force {
+    gap: 0;
+    padding: 3px 6px;
+    font-size: 10px;
+    box-shadow: none;
+}
+
+#hud_overlay.status-only #hud_monitor,
+#hud_overlay.status-only #hud_type,
+#hud_overlay.status-only #hud_pressure_wrap,
+#hud_overlay.status-only #hud_coord,
+#hud_overlay.disconnected-force #hud_monitor,
+#hud_overlay.disconnected-force #hud_type,
+#hud_overlay.disconnected-force #hud_pressure_wrap,
+#hud_overlay.disconnected-force #hud_coord {
+    display: none;
+}
+
+#hud_overlay.hide:not(.disconnected-force) {
     display: none !important;
+}
+
+#hud_overlay.disconnected-force {
+    display: flex !important;
+    background: rgba(28, 16, 18, 0.86);
+    border-color: rgba(239, 68, 68, 0.45);
 }
 
 .hud-item {
@@ -167,6 +202,12 @@ canvas#tablet_canvas {
     color: #ef4444;
 }
 
+#hud_state.disconnected {
+    background: rgba(239, 68, 68, 0.22);
+    color: #f87171;
+    letter-spacing: 0.4px;
+}
+
 .pressure-bar-bg {
     width: 60px;
     height: 6px;
@@ -183,15 +224,14 @@ canvas#tablet_canvas {
 
 .sidebar-toggle-btn {
     position: absolute;
-    top: 14px;
-    right: 14px;
-    width: 36px;
-    height: 36px;
-    border-radius: 8px;
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    right: calc(8px + env(safe-area-inset-right, 0px));
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
     background: var(--hud-bg);
     border: 1px solid var(--border-color);
     color: var(--color);
-    font-size: 16px;
     display: none;
     align-items: center;
     justify-content: center;
@@ -199,12 +239,40 @@ canvas#tablet_canvas {
     z-index: 20;
     padding: 0;
     margin: 0;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+}
+
+.sidebar-toggle-btn.dock-edge {
+    top: 50%;
+    right: calc(4px + env(safe-area-inset-right, 0px));
+    transform: translateY(-50%);
+    width: 26px;
+    height: 42px;
+    border-radius: 8px;
+    opacity: 0.72;
 }
 
 body.lefty .sidebar-toggle-btn {
     right: auto;
-    left: 14px;
+    left: calc(8px + env(safe-area-inset-left, 0px));
+}
+
+body.lefty .sidebar-toggle-btn.dock-edge {
+    right: auto;
+    left: calc(4px + env(safe-area-inset-left, 0px));
+}
+
+.sidebar-toggle-btn svg,
+.sidebar-close-btn svg {
+    display: block;
+    pointer-events: none;
+}
+
+.icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
 }
 
 #settings {

@@ -1,7 +1,11 @@
 use std::collections::HashMap;
+use std::ptr::null_mut;
 use tracing::warn;
-use winapi::shared::minwindef::DWORD;
-use winapi::shared::windef::{HWND, POINT};
+use winapi::shared::minwindef::{DWORD, UINT};
+use winapi::shared::windef::{HMONITOR, HWND, POINT, RECT};
+use winapi::shared::winerror::HRESULT;
+use winapi::um::libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryW};
+use winapi::um::wingdi::{GetDeviceCaps, LOGPIXELSX, LOGPIXELSY};
 use winapi::um::winuser::*;
 
 use crate::capturable::{Capturable, Geometry};
@@ -10,6 +14,8 @@ use crate::input::device::{InputDevice, InputDeviceType};
 use crate::protocol::{
     Button, KeyboardEvent, PointerEvent, PointerEventType, PointerType, WheelEvent,
 };
+
+const HIMETRIC_PER_INCH: f64 = 2540.0;
 
 #[derive(Default, Debug, Clone, Copy)]
 struct PenStateTracker {
@@ -20,6 +26,8 @@ struct PenStateTracker {
     has_last: bool,
     last_x: i32,
     last_y: i32,
+    last_himetric_x: i32,
+    last_himetric_y: i32,
     last_pressure: u32,
     last_tilt_x: i32,
     last_tilt_y: i32,
@@ -36,6 +44,8 @@ pub struct WindowsInput {
     multitouch_map: HashMap<i64, POINTER_TYPE_INFO>,
     touch_buf: Vec<POINTER_TYPE_INFO>,
     pen_tracker: PenStateTracker,
+    himetric_per_px_x: f64,
+    himetric_per_px_y: f64,
     pub stylus_only: bool,
     pub orientation: u16,
     pub pressure_sensitivity: f64,
@@ -43,6 +53,7 @@ pub struct WindowsInput {
 
 impl WindowsInput {
     pub fn new(capturable: Box<dyn Capturable>) -> Self {
+        let (himetric_per_px_x, himetric_per_px_y) = query_himetric_per_px(capturable.as_ref());
         unsafe {
             InitializeTouchInjection(5, TOUCH_FEEDBACK_INDIRECT);
             Self {
@@ -53,6 +64,8 @@ impl WindowsInput {
                 multitouch_map: HashMap::new(),
                 touch_buf: Vec::with_capacity(5),
                 pen_tracker: PenStateTracker::default(),
+                himetric_per_px_x,
+                himetric_per_px_y,
                 stylus_only: false,
                 orientation: 0,
                 pressure_sensitivity: 1.0,
@@ -91,6 +104,85 @@ fn map_pen_rotation(twist: i32, orientation: u16) -> Option<u32> {
     } else {
         Some(((twist as u32) + (orientation as u32)) % 360)
     }
+}
+
+fn query_himetric_per_px(capturable: &dyn Capturable) -> (f64, f64) {
+    let mut dpi_x: f64 = 0.0;
+    let mut dpi_y: f64 = 0.0;
+
+    if let Ok(Geometry::VirtualScreen(_, _, width, height, left, top)) = capturable.geometry() {
+        let rc = RECT {
+            left,
+            top,
+            right: left + width as i32,
+            bottom: top + height as i32,
+        };
+        unsafe {
+            let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_null() {
+                let shcore_name: Vec<u16> = "shcore.dll\0".encode_utf16().collect();
+                let shcore = LoadLibraryW(shcore_name.as_ptr());
+                if !shcore.is_null() {
+                    let proc = GetProcAddress(shcore, b"GetDpiForMonitor\0".as_ptr() as *const i8);
+                    if !proc.is_null() {
+                        const MDT_EFFECTIVE_DPI: u32 = 0;
+                        let func: extern "system" fn(HMONITOR, u32, *mut UINT, *mut UINT) -> HRESULT =
+                            std::mem::transmute(proc);
+                        let mut mx: UINT = 0;
+                        let mut my: UINT = 0;
+                        if func(hmon, MDT_EFFECTIVE_DPI, &mut mx, &mut my) == 0 && mx > 0 && my > 0 {
+                            dpi_x = mx as f64;
+                            dpi_y = my as f64;
+                        }
+                    }
+                    FreeLibrary(shcore);
+                }
+            }
+        }
+    }
+
+    if dpi_x <= 0.0 || dpi_y <= 0.0 {
+        unsafe {
+            let hdc = GetDC(null_mut());
+            if !hdc.is_null() {
+                let gx = GetDeviceCaps(hdc, LOGPIXELSX);
+                let gy = GetDeviceCaps(hdc, LOGPIXELSY);
+                ReleaseDC(null_mut(), hdc);
+                if gx > 0 && gy > 0 {
+                    dpi_x = gx as f64;
+                    dpi_y = gy as f64;
+                }
+            }
+        }
+    }
+
+    if dpi_x <= 0.0 || dpi_y <= 0.0 {
+        dpi_x = 96.0;
+        dpi_y = 96.0;
+    }
+
+    (HIMETRIC_PER_INCH / dpi_x, HIMETRIC_PER_INCH / dpi_y)
+}
+
+fn compute_pixel_and_himetric(
+    offset_x: i32,
+    offset_y: i32,
+    width: u32,
+    height: u32,
+    tx: f64,
+    ty: f64,
+    himetric_per_px_x: f64,
+    himetric_per_px_y: f64,
+) -> (i32, i32, i32, i32) {
+    let max_x = (offset_x + width as i32 - 1).max(offset_x);
+    let max_y = (offset_y + height as i32 - 1).max(offset_y);
+    let fx = (offset_x as f64 + tx * (width as f64 - 1.0)).clamp(offset_x as f64, max_x as f64);
+    let fy = (offset_y as f64 + ty * (height as f64 - 1.0)).clamp(offset_y as f64, max_y as f64);
+    let x = fx.round() as i32;
+    let y = fy.round() as i32;
+    let hx = (fx * himetric_per_px_x).round() as i32;
+    let hy = (fy * himetric_per_px_y).round() as i32;
+    (x, y, hx, hy)
 }
 
 impl Drop for WindowsInput {
@@ -146,12 +238,18 @@ impl InputDevice for WindowsInput {
         let tx = tx.clamp(0.0, 1.0);
         let ty = ty.clamp(0.0, 1.0);
 
-        // Virtual-screen coordinates for synthetic pointer injection (ptPixelLocation)
+        // Virtual-screen pixel & sub-pixel HIMETRIC coordinates for synthetic pointer injection
         // In Windows SyntheticPointerDevice, coordinates are relative to the virtual desktop bounding box origin (always >= 0)
-        let max_x = (offset_x + width as i32 - 1).max(offset_x);
-        let max_y = (offset_y + height as i32 - 1).max(offset_y);
-        let x = ((offset_x as f64 + tx * (width as f64 - 1.0)).round() as i32).clamp(offset_x, max_x);
-        let y = ((offset_y as f64 + ty * (height as f64 - 1.0)).round() as i32).clamp(offset_y, max_y);
+        let (x, y, hx, hy) = compute_pixel_and_himetric(
+            offset_x,
+            offset_y,
+            width,
+            height,
+            tx,
+            ty,
+            self.himetric_per_px_x,
+            self.himetric_per_px_y,
+        );
 
         // Desktop coordinates for SetCursorPos (used when pointer is emulated as Mouse)
         let max_screen_x = (left + width as i32 - 1).max(left);
@@ -219,9 +317,9 @@ impl InputDevice for WindowsInput {
                                     sourceDevice: std::ptr::null_mut(),
                                     hwndTarget: 0 as HWND,
                                     ptPixelLocation: POINT { x, y },
-                                    ptHimetricLocation: POINT { x: 0, y: 0 },
+                                    ptHimetricLocation: POINT { x: hx, y: hy },
                                     ptPixelLocationRaw: POINT { x, y },
-                                    ptHimetricLocationRaw: POINT { x: 0, y: 0 },
+                                    ptHimetricLocationRaw: POINT { x: hx, y: hy },
                                     dwTime: 0,
                                     historyCount: 1,
                                     InputData: 0,
@@ -297,7 +395,7 @@ impl InputDevice for WindowsInput {
                     0
                 };
 
-                // Deduplicate stationary UPDATE events with identical state
+                // Deduplicate stationary UPDATE events with identical state (including sub-pixel HIMETRIC)
                 let is_pure_update = button_change_type == POINTER_CHANGE_NONE
                     && (pointer_flags & POINTER_FLAG_UPDATE) != 0
                     && !is_leave_event;
@@ -305,6 +403,8 @@ impl InputDevice for WindowsInput {
                     && self.pen_tracker.has_last
                     && self.pen_tracker.last_x == x
                     && self.pen_tracker.last_y == y
+                    && self.pen_tracker.last_himetric_x == hx
+                    && self.pen_tracker.last_himetric_y == hy
                     && self.pen_tracker.last_pressure == pressure_val
                     && self.pen_tracker.last_tilt_x == tilt_x
                     && self.pen_tracker.last_tilt_y == tilt_y
@@ -318,6 +418,8 @@ impl InputDevice for WindowsInput {
                 self.pen_tracker.has_last = !is_leave_event;
                 self.pen_tracker.last_x = x;
                 self.pen_tracker.last_y = y;
+                self.pen_tracker.last_himetric_x = hx;
+                self.pen_tracker.last_himetric_y = hy;
                 self.pen_tracker.last_pressure = pressure_val;
                 self.pen_tracker.last_tilt_x = tilt_x;
                 self.pen_tracker.last_tilt_y = tilt_y;
@@ -339,9 +441,9 @@ impl InputDevice for WindowsInput {
                             sourceDevice: std::ptr::null_mut(),
                             hwndTarget: 0 as HWND,
                             ptPixelLocation: POINT { x, y },
-                            ptHimetricLocation: POINT { x: 0, y: 0 },
+                            ptHimetricLocation: POINT { x: hx, y: hy },
                             ptPixelLocationRaw: POINT { x, y },
-                            ptHimetricLocationRaw: POINT { x: 0, y: 0 },
+                            ptHimetricLocationRaw: POINT { x: hx, y: hy },
                             dwTime: 0,
                             historyCount: 1,
                             InputData: 0,
@@ -423,7 +525,9 @@ impl InputDevice for WindowsInput {
                     pointer_touch_info.pointerInfo.pointerFlags = pointer_flags;
                     pointer_touch_info.pointerInfo.pointerId = (event.pointer_id.abs() % 5) as u32;
                     pointer_touch_info.pointerInfo.ptPixelLocation = POINT { x, y };
+                    pointer_touch_info.pointerInfo.ptHimetricLocation = POINT { x: hx, y: hy };
                     pointer_touch_info.pointerInfo.ptPixelLocationRaw = POINT { x, y };
+                    pointer_touch_info.pointerInfo.ptHimetricLocationRaw = POINT { x: hx, y: hy };
                     pointer_touch_info.pointerInfo.historyCount = 1;
                     pointer_touch_info.touchFlags = TOUCH_FLAG_NONE;
                     pointer_touch_info.touchMask = TOUCH_MASK_PRESSURE;
@@ -496,6 +600,9 @@ impl InputDevice for WindowsInput {
     }
 
     fn set_capturable(&mut self, capturable: Box<dyn Capturable>) {
+        let (hx_scale, hy_scale) = query_himetric_per_px(capturable.as_ref());
+        self.himetric_per_px_x = hx_scale;
+        self.himetric_per_px_y = hy_scale;
         self.capturable = capturable.clone();
         self.autopilot_device.set_capturable(capturable);
         self.pen_tracker = PenStateTracker::default();
@@ -527,5 +634,74 @@ mod tests {
         assert_eq!(map_pen_rotation(45, 0), Some(45));
         assert_eq!(map_pen_rotation(350, 90), Some(80));
         assert_eq!(map_pen_rotation(0, 270), Some(270));
+    }
+
+    #[test]
+    fn test_compute_pixel_and_himetric_subpixel() {
+        let scale = HIMETRIC_PER_INCH / 96.0;
+        // Two normalized X values that round to the exact same integer pixel (500)
+        let (x1, _y1, hx1, _hy1) =
+            compute_pixel_and_himetric(0, 0, 1920, 1080, 500.1 / 1919.0, 0.5, scale, scale);
+        let (x2, _y2, hx2, _hy2) =
+            compute_pixel_and_himetric(0, 0, 1920, 1080, 500.4 / 1919.0, 0.5, scale, scale);
+        assert_eq!(x1, 500);
+        assert_eq!(x2, 500);
+        assert!(hx2 > hx1, "expected distinct sub-pixel HIMETRIC coords: {hx1} vs {hx2}");
+    }
+
+    #[test]
+    fn test_inject_synthetic_pen_with_himetric() {
+        unsafe {
+            let handle = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+            if handle.is_null() {
+                return;
+            }
+            let mut cur = POINT { x: 100, y: 100 };
+            GetCursorPos(&mut cur);
+            let vleft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vtop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vx = (cur.x - vleft).max(0);
+            let vy = (cur.y - vtop).max(0);
+            let scale = HIMETRIC_PER_INCH / 96.0;
+            let hx = ((vx as f64 + 0.25) * scale).round() as i32;
+            let hy = ((vy as f64 + 0.25) * scale).round() as i32;
+
+            let mut info = POINTER_TYPE_INFO {
+                type_: PT_PEN,
+                u: std::mem::zeroed(),
+            };
+            *info.u.penInfo_mut() = POINTER_PEN_INFO {
+                pointerInfo: POINTER_INFO {
+                    pointerType: PT_PEN,
+                    pointerId: 0,
+                    frameId: 0,
+                    pointerFlags: POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+                    sourceDevice: null_mut(),
+                    hwndTarget: null_mut(),
+                    ptPixelLocation: POINT { x: vx, y: vy },
+                    ptHimetricLocation: POINT { x: hx, y: hy },
+                    ptPixelLocationRaw: POINT { x: vx, y: vy },
+                    ptHimetricLocationRaw: POINT { x: hx, y: hy },
+                    dwTime: 0,
+                    historyCount: 1,
+                    InputData: 0,
+                    dwKeyStates: 0,
+                    PerformanceCount: 0,
+                    ButtonChangeType: POINTER_CHANGE_NONE,
+                },
+                penFlags: PEN_FLAG_NONE,
+                penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                pressure: 0,
+                rotation: 0,
+                tiltX: 0,
+                tiltY: 0,
+            };
+            let ok = InjectSyntheticPointerInput(handle, &info, 1);
+            // Leave range cleanly
+            info.u.penInfo_mut().pointerInfo.pointerFlags = POINTER_FLAG_PRIMARY | POINTER_FLAG_UPDATE;
+            InjectSyntheticPointerInput(handle, &info, 1);
+            DestroySyntheticPointerDevice(handle);
+            assert_ne!(ok, 0, "InjectSyntheticPointerInput failed with non-zero ptHimetricLocation");
+        }
     }
 }

@@ -23,7 +23,7 @@ impl Weylus {
     pub fn start(
         &mut self,
         config: &Config,
-        mut on_web_message: impl FnMut(Web2UiMessage) + Send + 'static,
+        on_web_message: impl FnMut(Web2UiMessage) + Send + 'static,
     ) -> Result<(), String> {
         // Fresh shutdown notifier each start so any stale permit from an earlier stop cannot leak
         self.notify_shutdown = Arc::new(tokio::sync::Notify::new());
@@ -49,11 +49,10 @@ impl Weylus {
             try_mediafoundation: false,
         };
 
-        let (sender_ui, mut receiver_ui) = tokio::sync::mpsc::channel(100);
         let (sender_startup, receiver_startup) = tokio::sync::oneshot::channel();
 
         let web_thread = crate::web::run(
-            sender_ui,
+            on_web_message,
             sender_startup,
             self.notify_shutdown.clone(),
             WebServerConfig {
@@ -94,11 +93,6 @@ impl Weylus {
             }
         }
         self.web_thread = Some(web_thread);
-        std::thread::spawn(move || {
-            while let Some(msg) = receiver_ui.blocking_recv() {
-                on_web_message(msg);
-            }
-        });
         Ok(())
     }
 

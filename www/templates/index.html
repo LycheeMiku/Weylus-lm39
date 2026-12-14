@@ -2,7 +2,7 @@
 <html>
 
 <head>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="mobile-web-app-capable" content="yes">
@@ -18,7 +18,7 @@
     <main id="main">
         <canvas id="bg_canvas"></canvas>
         <canvas id="tablet_canvas"></canvas>
-        <div id="hud_overlay">
+        <div id="hud_overlay" class="status-only">
             <div class="hud-item" id="hud_monitor">DISP 1</div>
             <div class="hud-item" id="hud_type">PEN</div>
             <div class="hud-item" id="hud_state">IDLE</div>
@@ -30,20 +30,40 @@
             </div>
             <div class="hud-item" id="hud_coord">X: 0 | Y: 0</div>
         </div>
-        <button id="btn_toggle_sidebar" class="sidebar-toggle-btn" title="Toggle Sidebar">⚙</button>
+        <button id="btn_toggle_sidebar" class="sidebar-toggle-btn" title="Toggle Settings" aria-label="Toggle Settings">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="4" y1="6" x2="20" y2="6"></line>
+                <line x1="4" y1="12" x2="20" y2="12"></line>
+                <line x1="4" y1="18" x2="20" y2="18"></line>
+                <circle cx="9" cy="6" r="2" fill="var(--background-color-1)"></circle>
+                <circle cx="15" cy="12" r="2" fill="var(--background-color-1)"></circle>
+                <circle cx="10" cy="18" r="2" fill="var(--background-color-1)"></circle>
+            </svg>
+        </button>
         <div id="debug_overlay" class="hide"></div>
     </main>
     <aside id="settings">
         <div class="settings-header">
             <h2>Tablet Settings</h2>
-            <button id="btn_close_sidebar" class="sidebar-close-btn" title="Close Sidebar">✕</button>
+            <button id="btn_close_sidebar" class="sidebar-close-btn" title="Close Sidebar" aria-label="Close Sidebar">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                </svg>
+            </button>
         </div>
         <div id="settings_scroll">
             <section>
                 <label for="window">Target Monitor:</label>
                 <select id="window"></select>
                 <div style="display: flex; gap: 8px; margin-top: 6px;">
-                    <button id="btn_cycle_monitor" style="flex: 1; margin: 0;">Switch Monitor ⤾</button>
+                    <button id="btn_cycle_monitor" class="icon-btn" style="flex: 1; margin: 0;">
+                        <span>Switch Monitor</span>
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <polyline points="23 4 23 10 17 10"></polyline>
+                            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                        </svg>
+                    </button>
                     <button id="refresh" style="flex: 1; margin: 0;">Refresh</button>
                 </div>
             </section>
@@ -84,7 +104,13 @@
                         <option value="60">60 Hz</option>
                     </select>
                 </label>
-                <label><input type="checkbox" id="enable_hud" checked /> <span>Show HUD Status</span></label>
+                <label for="hud_mode">HUD Display:
+                    <select id="hud_mode">
+                        <option value="status">Status Only (Low Power)</option>
+                        <option value="full">Full (Monitor, Pressure, Coords)</option>
+                        <option value="off">Hidden</option>
+                    </select>
+                </label>
                 <label><input type="checkbox" id="stroke_preview" checked /> <span>Pen Stroke Preview</span></label>
                 <label><input type="checkbox" id="eco_mode" /> <span>Eco Power Saver (Pure Black)</span></label>
             </section>
