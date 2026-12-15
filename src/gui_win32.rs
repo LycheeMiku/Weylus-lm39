@@ -8,12 +8,14 @@ use std::sync::{mpsc, Arc, Mutex};
 use tracing::{error, info};
 
 use winapi::shared::minwindef::{BOOL, DWORD, HINSTANCE, LPARAM, LRESULT, UINT, WPARAM};
-use winapi::shared::windef::{COLORREF, HBRUSH, HFONT, HWND, RECT};
+use winapi::shared::windef::{COLORREF, HBRUSH, HFONT, HICON, HWND, RECT};
 use winapi::um::commctrl::{
     InitCommonControlsEx, ICC_LINK_CLASS, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, NMLINK,
     NM_CLICK, NM_RETURN,
 };
-use winapi::um::libloaderapi::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use winapi::um::libloaderapi::{
+    FreeLibrary, GetModuleHandleW, GetProcAddress, LoadLibraryExW, LoadLibraryW,
+};
 use winapi::um::shellapi::ShellExecuteW;
 use winapi::um::winbase::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use winapi::um::wingdi::{
@@ -170,6 +172,45 @@ fn create_ui_font(dpi: u32) -> HFONT {
     }
 }
 
+// Windows native graphics tablet / pen icon resources (in priority order)
+const SYSTEM_TABLET_ICONS: &[(&str, u16)] = &[
+    ("ddores.dll", 2202),    // Windows 10/11 modern graphics tablet + pen
+    ("TabletPC.cpl", 10200), // Classic Tablet PC display + pen fallback
+    ("TabletPC.cpl", 10201), // Classic stylus pen fallback
+];
+
+fn load_system_tablet_icon(size: i32) -> Option<HICON> {
+    const LOAD_LIBRARY_AS_DATAFILE: DWORD = 0x0000_0002;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: DWORD = 0x0000_0800;
+    let sz = size.max(16);
+    unsafe {
+        for &(dll, res_id) in SYSTEM_TABLET_ICONS {
+            let wide_dll = to_wide(dll);
+            let hmod = LoadLibraryExW(
+                wide_dll.as_ptr(),
+                null_mut(),
+                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if hmod.is_null() {
+                continue;
+            }
+            let hicon = LoadImageW(
+                hmod,
+                MAKEINTRESOURCEW(res_id),
+                IMAGE_ICON,
+                sz,
+                sz,
+                0,
+            ) as HICON;
+            FreeLibrary(hmod);
+            if !hicon.is_null() {
+                return Some(hicon);
+            }
+        }
+    }
+    None
+}
+
 fn create_mono_font(dpi: u32) -> HFONT {
     unsafe {
         let face = to_wide("Consolas");
@@ -320,6 +361,8 @@ struct AppState {
     ui_font: HFONT,
     mono_font: HFONT,
     bg_brush: HBRUSH,
+    icon_big: HICON,
+    icon_small: HICON,
 
     // Controls
     lbl_access_code: HWND,
@@ -388,6 +431,36 @@ impl AppState {
             }
         }
         (rc.right - rc.left, rc.bottom - rc.top)
+    }
+
+    fn apply_window_icons(&mut self) {
+        let big_size = scale(32, self.dpi);
+        let small_size = scale(16, self.dpi);
+        if let Some(new_big) = load_system_tablet_icon(big_size) {
+            let old_big = self.icon_big;
+            self.icon_big = new_big;
+            unsafe {
+                SendMessageW(self.hwnd, WM_SETICON, ICON_BIG as WPARAM, new_big as LPARAM);
+                if !old_big.is_null() {
+                    DestroyIcon(old_big);
+                }
+            }
+        }
+        if let Some(new_small) = load_system_tablet_icon(small_size) {
+            let old_small = self.icon_small;
+            self.icon_small = new_small;
+            unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    WM_SETICON,
+                    ICON_SMALL as WPARAM,
+                    new_small as LPARAM,
+                );
+                if !old_small.is_null() {
+                    DestroyIcon(old_small);
+                }
+            }
+        }
     }
 
     fn apply_fonts(&self) {
@@ -817,6 +890,12 @@ impl Drop for AppState {
             if !self.bg_brush.is_null() {
                 DeleteObject(self.bg_brush as *mut _);
             }
+            if !self.icon_big.is_null() {
+                DestroyIcon(self.icon_big);
+            }
+            if !self.icon_small.is_null() {
+                DestroyIcon(self.icon_small);
+            }
         }
     }
 }
@@ -944,6 +1023,7 @@ unsafe extern "system" fn main_wnd_proc(
                     state.ui_font = create_ui_font(new_dpi);
                     state.mono_font = create_mono_font(new_dpi);
                     state.apply_fonts();
+                    state.apply_window_icons();
                     if !old_ui.is_null() {
                         DeleteObject(old_ui as *mut _);
                     }
@@ -1372,12 +1452,14 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
         let mut cfg_copy = config.clone();
         cfg_copy.log_level = active_level;
 
-        let state = Box::new(AppState {
+        let mut state = Box::new(AppState {
             hwnd,
             dpi,
             ui_font,
             mono_font,
             bg_brush,
+            icon_big: null_mut(),
+            icon_small: null_mut(),
             lbl_access_code,
             edit_access_code,
             lbl_bind_addr,
@@ -1411,6 +1493,7 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
         });
 
         state.apply_fonts();
+        state.apply_window_icons();
 
         // Size & center window on primary monitor
         let init_client_h = if config.enable_log {
@@ -1472,4 +1555,21 @@ pub fn get_input_area(
     _output_sender: std::sync::mpsc::Sender<crate::protocol::CustomInputAreas>,
 ) {
     // Custom input area overlay is only used on Linux Wayland.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_load_system_tablet_icon() {
+        for &size in &[16, 32, 48] {
+            let icon = load_system_tablet_icon(size)
+                .expect("expected Windows system tablet icon (ddores.dll #2202 or TabletPC.cpl)");
+            assert!(!icon.is_null());
+            unsafe {
+                assert_ne!(DestroyIcon(icon), 0);
+            }
+        }
+    }
 }
