@@ -7,8 +7,8 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="mobile-web-app-capable" content="yes">
     <title>Weylus - Graphics Tablet</title>
-    <link rel="stylesheet" href="style.css">
-    <script src="lib.js"></script>
+    <link rel="stylesheet" href="style.css?v={{style_version}}">
+    <script src="lib.js?v={{lib_version}}"></script>
     <script>
         run("{{log_level}}");
     </script>
@@ -16,7 +16,7 @@
 
 <body>
     <main id="main">
-        <canvas id="bg_canvas"></canvas>
+        <div id="active_area"></div>
         <canvas id="tablet_canvas"></canvas>
         <div id="hud_overlay" class="status-only">
             <div class="hud-item" id="hud_monitor">DISP 1</div>
@@ -91,6 +91,7 @@
                 </label>
                 <label for="hover_rate">Hover Rate:
                     <select id="hover_rate">
+                        <option value="auto" selected>Match Monitor</option>
                         <option value="0">Native (Full)</option>
                         <option value="120">120 Hz</option>
                         <option value="60">60 Hz</option>
@@ -112,6 +113,15 @@
                     </select>
                 </label>
                 <label><input type="checkbox" id="stroke_preview" checked /> <span>Pen Stroke Preview</span></label>
+                <label for="preview_rate">Preview Rate:
+                    <select id="preview_rate">
+                        <option value="15">15 Hz</option>
+                        <option value="24" selected>24 Hz (Default)</option>
+                        <option value="30">30 Hz</option>
+                        <option value="60">60 Hz</option>
+                        <option value="auto">Match Monitor</option>
+                    </select>
+                </label>
                 <label><input type="checkbox" id="eco_mode" /> <span>Eco Power Saver (Pure Black)</span></label>
             </section>
             <h3>Pressure Curve</h3>

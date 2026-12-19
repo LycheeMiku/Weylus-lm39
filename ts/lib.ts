@@ -9,10 +9,13 @@ enum LogLevel {
 let log_pre: HTMLPreElement;
 let log_level: LogLevel = LogLevel.ERROR;
 let no_log_messages: boolean = true;
+const MAX_LOG_LINES = 60;
+const logLines: string[] = [];
 
 function run(level: string) {
     window.onload = () => {
         log_pre = document.getElementById("log") as HTMLPreElement;
+        logLines.length = 0;
         if (log_pre) log_pre.textContent = "";
         if (LogLevel[level] !== undefined) {
             log_level = LogLevel[level];
@@ -41,15 +44,12 @@ function log(level: LogLevel, msg: string) {
         if (logSec) logSec.classList.remove("hide");
     }
     if (log_pre) {
-        log_pre.textContent += `${LogLevel[level]}: ${msg}\n`;
+        logLines.push(`${LogLevel[level]}: ${msg}`);
+        if (logLines.length > MAX_LOG_LINES) {
+            logLines.splice(0, logLines.length - MAX_LOG_LINES);
+        }
+        log_pre.textContent = logLines.join("\n") + "\n";
     }
-}
-
-class Rect {
-    x: number = 0;
-    y: number = 0;
-    w: number = 1;
-    h: number = 1;
 }
 
 class Settings {
@@ -63,6 +63,7 @@ class Settings {
     contact_rate_select: HTMLSelectElement;
     hud_mode_select: HTMLSelectElement;
     stroke_preview: HTMLInputElement;
+    preview_rate_select: HTMLSelectElement;
     eco_mode: HTMLInputElement;
     pressure_curve_preset: HTMLSelectElement;
     pressure_sensitivity: HTMLInputElement;
@@ -82,12 +83,16 @@ class Settings {
     stylusOnly: boolean = true;
     lockAspectRatio: boolean = true;
     canvasBg: string = "dots";
-    hoverRateHz: number = 0;
+    monitorRefreshHz: number = 60;
+    hoverRateSetting: string = "auto";
+    hoverRateHz: number = 60;
     hoverIntervalMs: number = 0;
     contactRateHz: number = 0;
     contactIntervalMs: number = 0;
     hudMode: string = "status";
     strokePreview: boolean = true;
+    previewRateSetting: string = "24";
+    previewRateHz: number = 24;
     ecoMode: boolean = false;
     minPressure: number = 0;
     gamma: number = 1.0;
@@ -107,6 +112,7 @@ class Settings {
         this.contact_rate_select = document.getElementById("contact_rate") as HTMLSelectElement;
         this.hud_mode_select = document.getElementById("hud_mode") as HTMLSelectElement;
         this.stroke_preview = document.getElementById("stroke_preview") as HTMLInputElement;
+        this.preview_rate_select = document.getElementById("preview_rate") as HTMLSelectElement;
         this.eco_mode = document.getElementById("eco_mode") as HTMLInputElement;
         this.pressure_curve_preset = document.getElementById("pressure_curve_preset") as HTMLSelectElement;
         this.pressure_sensitivity = document.getElementById("pressure_sensitivity") as HTMLInputElement;
@@ -234,38 +240,41 @@ class Settings {
                 this.pressure_sensitivity.value = "0.55";
             }
             this.gamma_out.value = this.pressure_sensitivity.value;
-            this.save_and_sync();
+            this.refreshCache();
+            this.save_settings();
         };
 
         let auto_sync = () => this.save_and_sync();
+        let save_local = () => {
+            this.refreshCache();
+            this.save_settings();
+        };
         this.capturable_select.onchange = auto_sync;
         this.stylus_only.onchange = auto_sync;
-        this.lock_aspect_ratio.onchange = auto_sync;
         this.orientation_select.onchange = auto_sync;
-        this.canvas_bg_select.onchange = auto_sync;
+        this.lock_aspect_ratio.onchange = () => {
+            this.refreshCache();
+            this.save_settings();
+            if (tabletEngine) tabletEngine.updateVisuals();
+        };
+        this.canvas_bg_select.onchange = save_local;
         if (this.hover_rate_select) {
-            this.hover_rate_select.onchange = () => {
-                this.refreshCache();
-                this.save_settings();
-            };
+            this.hover_rate_select.onchange = save_local;
         }
         if (this.contact_rate_select) {
-            this.contact_rate_select.onchange = () => {
-                this.refreshCache();
-                this.save_settings();
-            };
+            this.contact_rate_select.onchange = save_local;
         }
         if (this.hud_mode_select) {
-            this.hud_mode_select.onchange = () => {
-                this.refreshCache();
-                this.save_settings();
-            };
+            this.hud_mode_select.onchange = save_local;
         }
         this.stroke_preview.onchange = () => {
             this.refreshCache();
             this.save_settings();
             if (tabletEngine) tabletEngine.syncPreviewState();
         };
+        if (this.preview_rate_select) {
+            this.preview_rate_select.onchange = save_local;
+        }
         if (this.eco_mode) {
             this.eco_mode.onchange = () => {
                 this.refreshCache();
@@ -279,24 +288,50 @@ class Settings {
                 }
             };
         }
-        this.pressure_sensitivity.onchange = auto_sync;
-        this.min_pressure.onchange = auto_sync;
+        this.pressure_sensitivity.onchange = save_local;
+        this.min_pressure.onchange = save_local;
 
         this.load_settings();
         this.refreshCache();
+    }
+
+    updateAutoRateOptionLabel(select: HTMLSelectElement | null) {
+        if (!select || !select.options) return;
+        for (let i = 0; i < select.options.length; i++) {
+            if (select.options[i].value === "auto") {
+                select.options[i].text = `Match Monitor (${this.monitorRefreshHz} Hz)`;
+                break;
+            }
+        }
     }
 
     refreshCache() {
         this.stylusOnly = this.stylus_only ? this.stylus_only.checked : true;
         this.lockAspectRatio = this.lock_aspect_ratio ? this.lock_aspect_ratio.checked : true;
         this.canvasBg = this.canvas_bg_select ? this.canvas_bg_select.value : "dots";
-        this.hoverRateHz = this.hover_rate_select ? (Number(this.hover_rate_select.value) || 0) : 0;
+        this.hoverRateSetting = this.hover_rate_select ? (this.hover_rate_select.value || "auto") : "auto";
+        this.hoverRateHz = this.hoverRateSetting === "auto"
+            ? this.monitorRefreshHz
+            : (Number(this.hoverRateSetting) || 0);
         this.hoverIntervalMs = this.hoverRateHz > 0 ? (1000.0 / this.hoverRateHz) * 0.85 : 0;
         this.contactRateHz = this.contact_rate_select ? (Number(this.contact_rate_select.value) || 0) : 0;
         this.contactIntervalMs = this.contactRateHz > 0 ? (1000.0 / this.contactRateHz) * 0.85 : 0;
         this.hudMode = this.hud_mode_select ? (this.hud_mode_select.value || "status") : "status";
         this.strokePreview = this.stroke_preview ? this.stroke_preview.checked : true;
+        this.previewRateSetting = this.preview_rate_select ? (this.preview_rate_select.value || "24") : "24";
+        this.previewRateHz = this.previewRateSetting === "auto"
+            ? this.monitorRefreshHz
+            : (Number(this.previewRateSetting) || 24);
         this.ecoMode = this.eco_mode ? this.eco_mode.checked : false;
+
+        this.updateAutoRateOptionLabel(this.hover_rate_select);
+        this.updateAutoRateOptionLabel(this.preview_rate_select);
+        if (this.preview_rate_select) {
+            this.preview_rate_select.disabled = !this.strokePreview || this.ecoMode;
+        }
+        if (tabletEngine) {
+            tabletEngine.setPreviewRate(this.previewRateHz);
+        }
         this.minPressure = this.min_pressure ? (this.min_pressure.valueAsNumber || 0) : 0;
         this.gamma = this.pressure_sensitivity ? (this.pressure_sensitivity.valueAsNumber || 1.0) : 1.0;
         this.rotationSensitivity = this.rotation_sensitivity
@@ -321,6 +356,7 @@ class Settings {
         }
 
         document.body.classList.toggle("eco-mode", this.ecoMode);
+        document.body.dataset.bg = this.canvasBg;
         let isOledBg = this.canvasBg === "oled" || this.canvasBg === "oled_dots" || this.canvasBg === "oled_grid";
         document.body.classList.toggle("oled-bg", isOledBg);
 
@@ -362,8 +398,8 @@ class Settings {
     }
 
     save_and_sync() {
-        this.refreshCache();
         this.updateTargetMonitorAspect();
+        this.refreshCache();
         this.save_settings();
         this.send_server_config();
         if (tabletEngine) {
@@ -384,6 +420,10 @@ class Settings {
                     tabletEngine.updateVisuals();
                 }
             }
+            let hzMatch = opt.text.match(/@\s*(\d+(?:\.\d+)?)\s*Hz/i);
+            let parsedHz = hzMatch ? Math.round(parseFloat(hzMatch[1])) : 60;
+            this.monitorRefreshHz = Math.max(15, Math.min(500, parsedHz || 60));
+            this.refreshCache();
             if (pointerHandler && pointerHandler.hud) {
                 pointerHandler.hud.setMonitor(opt.text);
             }
@@ -399,10 +439,6 @@ class Settings {
             orientation: Number(this.orientation_select.value) || 0,
             pressure_curve: this.pressure_curve_preset.value,
             pressure_sensitivity: this.gamma,
-            max_width: 1920,
-            max_height: 1080,
-            frame_rate: 0,
-            capture_cursor: false,
         };
         if (this.webSocket.readyState === WebSocket.OPEN) {
             this.webSocket.send(JSON.stringify({ Config: conf }));
@@ -416,10 +452,12 @@ class Settings {
             lock_aspect_ratio: this.lock_aspect_ratio.checked,
             orientation: this.orientation_select.value,
             canvas_bg: this.canvas_bg_select.value,
-            hover_rate: this.hover_rate_select ? this.hover_rate_select.value : "0",
+            hover_rate: this.hover_rate_select ? this.hover_rate_select.value : "auto",
+            hover_rate_v2: true,
             contact_rate: this.contact_rate_select ? this.contact_rate_select.value : "0",
             hud_mode: this.hud_mode_select ? this.hud_mode_select.value : "status",
             stroke_preview: this.stroke_preview.checked,
+            preview_rate: this.preview_rate_select ? this.preview_rate_select.value : "24",
             eco_mode: this.eco_mode ? this.eco_mode.checked : false,
             sidebar_visible: this.visible,
             pressure_curve_preset: this.pressure_curve_preset.value,
@@ -450,8 +488,17 @@ class Settings {
             if (data.lock_aspect_ratio !== undefined) this.lock_aspect_ratio.checked = data.lock_aspect_ratio;
             if (data.orientation !== undefined) this.orientation_select.value = data.orientation;
             if (data.canvas_bg !== undefined) this.canvas_bg_select.value = data.canvas_bg;
-            if (data.hover_rate !== undefined && this.hover_rate_select) {
-                this.hover_rate_select.value = String(data.hover_rate);
+            if (this.hover_rate_select) {
+                if (data.hover_rate !== undefined) {
+                    let hr = String(data.hover_rate);
+                    // One-time migration from legacy default "0" (Native Full) to new default "auto" (Match Monitor)
+                    if (hr === "0" && !data.hover_rate_v2) {
+                        hr = "auto";
+                    }
+                    this.hover_rate_select.value = hr;
+                } else {
+                    this.hover_rate_select.value = "auto";
+                }
             }
             if (data.contact_rate !== undefined && this.contact_rate_select) {
                 this.contact_rate_select.value = String(data.contact_rate);
@@ -466,6 +513,9 @@ class Settings {
                 }
             }
             if (data.stroke_preview !== undefined) this.stroke_preview.checked = data.stroke_preview;
+            if (this.preview_rate_select) {
+                this.preview_rate_select.value = data.preview_rate !== undefined ? String(data.preview_rate) : "24";
+            }
             if (data.eco_mode !== undefined && this.eco_mode) this.eco_mode.checked = data.eco_mode;
             if (data.sidebar_visible !== undefined) {
                 this.setSidebarVisible(!!data.sidebar_visible, false);
@@ -509,18 +559,21 @@ for (let i = 0; i <= 100; i++) {
 class TabletEngine {
     canvas: HTMLCanvasElement;
     ctx: CanvasRenderingContext2D;
-    bgCanvas: HTMLCanvasElement;
-    bgCtx: CanvasRenderingContext2D;
+    mainEl: HTMLElement | null;
+    activeAreaEl: HTMLElement | null;
     toggleBtn: HTMLElement | null;
-    bgDirty: boolean = true;
     animating: boolean = false;
     lastRenderMs: number = 0;
-    dpr: number = window.devicePixelRatio || 1;
     cssW: number = 1;
     cssH: number = 1;
     cachedRect: DOMRect | null = null;
     // Active area stored in CSS pixels for direct pointer normalization & 1x preview drawing
     activeRect: { x: number; y: number; w: number; h: number } = { x: 0, y: 0, w: 1, h: 1 };
+    lastBoxX: number = -1;
+    lastBoxY: number = -1;
+    lastBoxW: number = -1;
+    lastBoxH: number = -1;
+    lastHasLetterbox: boolean = false;
     targetAspectRatio: number = 16 / 9;
     strokes: StrokePoint[][] = [];
     currentStrokes: Map<number, StrokePoint[]> = new Map();
@@ -537,21 +590,45 @@ class TabletEngine {
     curDirtyMaxX: number = 0;
     curDirtyMaxY: number = 0;
     fadeDuration: number = 800; // ms
-    frameIntervalMs: number = 32; // ~30fps cap for fading preview to save ProMotion/GPU power
+    frameIntervalMs: number = 37.5; // Default 24fps cap ((1000/24)*0.9) to save ProMotion/GPU power
+    previewTimer: any = null;
     boundRenderLoop: () => void;
+    boundScheduleRaf: () => void;
 
     constructor(canvas: HTMLCanvasElement) {
         this.canvas = canvas;
         this.ctx = canvas.getContext("2d");
-        this.bgCanvas = (document.getElementById("bg_canvas") as HTMLCanvasElement) || document.createElement("canvas");
-        this.bgCtx = this.bgCanvas.getContext("2d");
+        this.mainEl = document.getElementById("main");
+        this.activeAreaEl = document.getElementById("active_area");
         this.toggleBtn = document.getElementById("btn_toggle_sidebar");
         this.boundRenderLoop = () => this.renderLoop();
+        this.boundScheduleRaf = () => {
+            this.previewTimer = null;
+            this.requestRenderImmediate();
+        };
+        if (settings) {
+            this.setPreviewRate(settings.previewRateHz);
+        }
         this.resize();
         window.addEventListener("resize", () => {
             this.resize();
-            this.updateVisuals();
         });
+    }
+
+    clearPreviewTimer() {
+        if (this.previewTimer !== null) {
+            clearTimeout(this.previewTimer);
+            this.previewTimer = null;
+        }
+    }
+
+    setPreviewRate(hz: number) {
+        let clamped = Math.max(15, Math.min(500, hz || 24));
+        this.frameIntervalMs = (1000.0 / clamped) * 0.9;
+        this.clearPreviewTimer();
+        if (this.strokes.length > 0 || this.currentStrokes.size > 0) {
+            this.requestRenderImmediate();
+        }
     }
 
     getCanvasRect(): DOMRect {
@@ -576,6 +653,8 @@ class TabletEngine {
     syncPreviewState() {
         let previewOn = settings ? settings.isStrokePreviewActive() : true;
         if (!previewOn) {
+            this.clearPreviewTimer();
+            this.lastRenderMs = 0;
             for (let i = 0; i < this.strokes.length; i++) {
                 this.recycleStroke(this.strokes[i]);
             }
@@ -597,27 +676,21 @@ class TabletEngine {
     }
 
     resize() {
-        this.dpr = window.devicePixelRatio || 1;
         let rect = this.canvas.getBoundingClientRect();
         this.cachedRect = rect;
         this.cssW = Math.max(1, Math.round(rect.width));
         this.cssH = Math.max(1, Math.round(rect.height));
 
-        // Static background stays crisp at full DPR (drawn only on resize/settings change)
-        this.bgCanvas.width = Math.max(1, Math.round(this.cssW * this.dpr));
-        this.bgCanvas.height = Math.max(1, Math.round(this.cssH * this.dpr));
-
         // Preview layer runs at 1x CSS resolution (75% less memory/fillrate) or 1x1 when off
         this.syncPreviewState();
         this.calculateActiveArea();
-        this.bgDirty = true;
-        this.requestRender();
     }
 
     calculateActiveArea() {
         let cw = this.cssW;
         let ch = this.cssH;
-        if (!settings || !settings.lockAspectRatio) {
+        let isLocked = settings ? settings.lockAspectRatio : true;
+        if (!isLocked) {
             this.activeRect.x = 0;
             this.activeRect.y = 0;
             this.activeRect.w = cw;
@@ -638,6 +711,29 @@ class TabletEngine {
             this.activeRect.h = ah;
         }
 
+        let ar = this.activeRect;
+        let hasLetterbox = isLocked && (ar.w < cw || ar.h < ch);
+        if (this.activeAreaEl) {
+            if (ar.x !== this.lastBoxX || ar.y !== this.lastBoxY || ar.w !== this.lastBoxW || ar.h !== this.lastBoxH) {
+                this.lastBoxX = ar.x;
+                this.lastBoxY = ar.y;
+                this.lastBoxW = ar.w;
+                this.lastBoxH = ar.h;
+                let s = this.activeAreaEl.style;
+                s.left = `${ar.x}px`;
+                s.top = `${ar.y}px`;
+                s.width = `${ar.w}px`;
+                s.height = `${ar.h}px`;
+            }
+            if (hasLetterbox !== this.lastHasLetterbox) {
+                this.lastHasLetterbox = hasLetterbox;
+                this.activeAreaEl.classList.toggle("has-border", hasLetterbox);
+                if (this.mainEl) {
+                    this.mainEl.classList.toggle("has-letterbox", hasLetterbox);
+                }
+            }
+        }
+
         // Dock settings button to vertical mid-edge when there is no top letterbox margin
         // so it never blocks Windows' top-right window close/min/max controls.
         if (this.toggleBtn) {
@@ -647,15 +743,27 @@ class TabletEngine {
 
     updateVisuals() {
         this.calculateActiveArea();
-        this.bgDirty = true;
-        this.requestRender();
     }
 
-    requestRender() {
+    requestRenderImmediate() {
         if (!this.animating) {
             this.animating = true;
             requestAnimationFrame(this.boundRenderLoop);
         }
+    }
+
+    requestRender() {
+        if (this.animating || this.previewTimer !== null) {
+            return;
+        }
+        if (this.lastRenderMs > 0 && this.frameIntervalMs >= 20) {
+            let remaining = this.frameIntervalMs - (performance.now() - this.lastRenderMs);
+            if (remaining > 4) {
+                this.previewTimer = setTimeout(this.boundScheduleRaf, Math.max(1, Math.floor(remaining - 4)));
+                return;
+            }
+        }
+        this.requestRenderImmediate();
     }
 
     addPoint(pointerId: number, cssX: number, cssY: number, pressure: number, timeMs: number) {
@@ -695,103 +803,6 @@ class TabletEngine {
                 this.recycleStroke(stroke);
             }
             this.currentStrokes.delete(pointerId);
-        }
-    }
-
-    rebuildBgCache() {
-        let ctx = this.bgCtx;
-        let dpr = this.dpr;
-        let cw = this.cssW;
-        let ch = this.cssH;
-
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, cw, ch);
-
-        let isEco = settings && settings.ecoMode;
-        let ar = this.activeRect;
-        let isLocked = settings && settings.lockAspectRatio;
-
-        // Eco Pure Black mode: skip all bright patterns, keep only a faint hairline boundary if locked
-        if (isEco) {
-            if (isLocked && (ar.w < cw || ar.h < ch)) {
-                ctx.strokeStyle = "rgba(59, 130, 246, 0.22)";
-                ctx.lineWidth = 1;
-                ctx.strokeRect(ar.x + 0.5, ar.y + 0.5, ar.w - 1, ar.h - 1);
-            }
-            return;
-        }
-
-        // 1. Draw Active Area Boundary if aspect ratio is locked
-        if (isLocked && (ar.w < cw || ar.h < ch)) {
-            ctx.fillStyle = "rgba(0, 0, 0, 0.4)";
-            if (ar.x > 0) {
-                ctx.fillRect(0, 0, ar.x, ch);
-                ctx.fillRect(ar.x + ar.w, 0, cw - (ar.x + ar.w), ch);
-            }
-            if (ar.y > 0) {
-                ctx.fillRect(0, 0, cw, ar.y);
-                ctx.fillRect(0, ar.y + ar.h, cw, ch - (ar.y + ar.h));
-            }
-
-            ctx.strokeStyle = "rgba(59, 130, 246, 0.5)";
-            ctx.lineWidth = 2;
-            ctx.strokeRect(ar.x, ar.y, ar.w, ar.h);
-
-            let cornerLen = 16;
-            ctx.strokeStyle = "rgba(59, 130, 246, 0.9)";
-            ctx.lineWidth = 3;
-            ctx.beginPath();
-            ctx.moveTo(ar.x, ar.y + cornerLen);
-            ctx.lineTo(ar.x, ar.y);
-            ctx.lineTo(ar.x + cornerLen, ar.y);
-            ctx.moveTo(ar.x + ar.w - cornerLen, ar.y);
-            ctx.lineTo(ar.x + ar.w, ar.y);
-            ctx.lineTo(ar.x + ar.w, ar.y + cornerLen);
-            ctx.moveTo(ar.x, ar.y + ar.h - cornerLen);
-            ctx.lineTo(ar.x, ar.y + ar.h);
-            ctx.lineTo(ar.x + cornerLen, ar.y + ar.h);
-            ctx.moveTo(ar.x + ar.w - cornerLen, ar.y + ar.h);
-            ctx.lineTo(ar.x + ar.w, ar.y + ar.h);
-            ctx.lineTo(ar.x + ar.w, ar.y + ar.h - cornerLen);
-            ctx.stroke();
-        }
-
-        // 2. Draw Background Pattern inside active area (cached once to static bg_canvas)
-        let bg = settings ? settings.canvasBg : "dots";
-        let isDots = bg === "dots" || bg === "oled_dots";
-        let isGrid = bg === "grid" || bg === "oled_grid";
-        let isOledPattern = bg === "oled_dots" || bg === "oled_grid";
-        if (isDots || isGrid) {
-            let step = 32;
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(ar.x, ar.y, ar.w, ar.h);
-            ctx.clip();
-
-            if (isDots) {
-                ctx.fillStyle = isOledPattern ? "rgba(160, 160, 160, 0.20)" : "rgba(160, 160, 160, 0.25)";
-                let r = 1.5;
-                let size = 3;
-                for (let x = ar.x + (step / 2); x < ar.x + ar.w; x += step) {
-                    for (let y = ar.y + (step / 2); y < ar.y + ar.h; y += step) {
-                        ctx.fillRect(x - r, y - r, size, size);
-                    }
-                }
-            } else if (isGrid) {
-                ctx.strokeStyle = isOledPattern ? "rgba(160, 160, 160, 0.10)" : "rgba(160, 160, 160, 0.12)";
-                ctx.lineWidth = 1;
-                ctx.beginPath();
-                for (let x = ar.x; x <= ar.x + ar.w; x += step) {
-                    ctx.moveTo(x, ar.y);
-                    ctx.lineTo(x, ar.y + ar.h);
-                }
-                for (let y = ar.y; y <= ar.y + ar.h; y += step) {
-                    ctx.moveTo(ar.x, y);
-                    ctx.lineTo(ar.x + ar.w, y);
-                }
-                ctx.stroke();
-            }
-            ctx.restore();
         }
     }
 
@@ -859,11 +870,6 @@ class TabletEngine {
     renderLoop() {
         this.animating = false;
 
-        if (this.bgDirty) {
-            this.rebuildBgCache();
-            this.bgDirty = false;
-        }
-
         if (!settings || !settings.isStrokePreviewActive()) {
             this.syncPreviewState();
             return;
@@ -875,9 +881,14 @@ class TabletEngine {
             return;
         }
 
-        // Throttle preview animation to ~30fps to save ProMotion & GPU battery
+        // Throttle preview animation to configured preview rate to save ProMotion & GPU battery
         if (this.lastRenderMs > 0 && now - this.lastRenderMs < this.frameIntervalMs) {
-            this.requestRender();
+            let remaining = this.frameIntervalMs - (now - this.lastRenderMs);
+            if (this.frameIntervalMs >= 20 && remaining > 4) {
+                this.previewTimer = setTimeout(this.boundScheduleRaf, Math.max(1, Math.floor(remaining - 4)));
+            } else {
+                this.requestRenderImmediate();
+            }
             return;
         }
         this.lastRenderMs = now;
@@ -1090,27 +1101,20 @@ class HudOverlay {
     }
 }
 
-function eventTypeToByte(t: string): number {
-    switch (t) {
-        case "pointerdown": return 1;
-        case "pointerup": return 2;
-        case "pointermove": return 3;
-        case "pointercancel": return 4;
-        case "pointerenter": return 5;
-        case "pointerleave": return 6;
-        case "pointerover": return 7;
-        case "pointerout": return 8;
-        default: return 3;
-    }
+const enum PointerEventCode {
+    DOWN = 1,
+    UP = 2,
+    MOVE = 3,
+    CANCEL = 4,
+    ENTER = 5,
+    LEAVE = 6,
 }
 
 function pointerTypeToByte(t: string): number {
-    switch (t) {
-        case "pen": return 1;
-        case "touch": return 2;
-        case "mouse": return 3;
-        default: return 0;
-    }
+    if (t === "pen") return 1;
+    if (t === "touch") return 2;
+    if (t === "mouse") return 3;
+    return 0;
 }
 
 const BINARY_EVENT_BYTES = 20;
@@ -1153,6 +1157,18 @@ class PenAngleFilter {
         tiltSensitivity: number,
         angleSmoothing: number
     ) {
+        if (rotationSensitivity <= 0.001 && tiltSensitivity <= 0.001) {
+            this.hasTwistAnchor = false;
+            this.hasTiltAnchor = false;
+            this.smoothedTiltX = 0;
+            this.smoothedTiltY = 0;
+            this.lastTimeMs = 0;
+            this.outTwist = TWIST_DISABLED;
+            this.outTiltX = 0;
+            this.outTiltY = 0;
+            return;
+        }
+
         let dtMs = this.lastTimeMs > 0 ? Math.max(0.5, Math.min(100, timeMs - this.lastTimeMs)) : 0;
         this.lastTimeMs = timeMs;
 
@@ -1296,20 +1312,16 @@ class PointerHandler {
             let pending = this.pendingHoverEvent;
             this.pendingHoverEvent = null;
             if (pending) {
-                this.onPointer(pending, "pointermove");
+                this.onPointer(pending, PointerEventCode.MOVE);
             }
         };
 
-        let handleEvent = (e: PointerEvent, eventType: string) => this.onPointer(e, eventType);
-
-        this.canvas.onpointerdown = (e) => handleEvent(e, "pointerdown");
-        this.canvas.onpointerup = (e) => handleEvent(e, "pointerup");
-        this.canvas.onpointercancel = (e) => handleEvent(e, "pointercancel");
-        this.canvas.onpointermove = (e) => handleEvent(e, "pointermove");
-        this.canvas.onpointerenter = (e) => handleEvent(e, "pointerenter");
-        this.canvas.onpointerleave = (e) => handleEvent(e, "pointerleave");
-        this.canvas.onpointerover = (e) => handleEvent(e, "pointerover");
-        this.canvas.onpointerout = (e) => handleEvent(e, "pointerout");
+        this.canvas.onpointerdown = (e) => this.onPointer(e, PointerEventCode.DOWN);
+        this.canvas.onpointerup = (e) => this.onPointer(e, PointerEventCode.UP);
+        this.canvas.onpointercancel = (e) => this.onPointer(e, PointerEventCode.CANCEL);
+        this.canvas.onpointermove = (e) => this.onPointer(e, PointerEventCode.MOVE);
+        this.canvas.onpointerenter = (e) => this.onPointer(e, PointerEventCode.ENTER);
+        this.canvas.onpointerleave = (e) => this.onPointer(e, PointerEventCode.LEAVE);
 
         this.canvas.ontouchmove = (e) => e.preventDefault();
         this.canvas.oncontextmenu = (e) => e.preventDefault();
@@ -1348,13 +1360,13 @@ class PointerHandler {
         }
     }
 
-    onPointer(event: PointerEvent, eventType: string) {
+    onPointer(event: PointerEvent, evTypeByte: number) {
         // Palm rejection / Stylus only mode filter (using cached primitive)
         if (settings.stylusOnly && event.pointerType !== "pen") {
             return;
         }
 
-        let isMove = eventType === "pointermove";
+        let isMove = evTypeByte === PointerEventCode.MOVE;
         let nowMs = performance.now();
         let isPureHoverMove =
             isMove &&
@@ -1394,8 +1406,8 @@ class PointerHandler {
         let rotSens = settings.rotationSensitivity;
         let tiltSens = settings.tiltSensitivity;
         let angleSmooth = settings.angleSmoothing;
+        let anglesEnabled = rotSens > 0.001 || tiltSens > 0.001;
         let contactInterval = settings.contactIntervalMs;
-        let evTypeByte = eventTypeToByte(eventType);
         let previewActive = settings.isStrokePreviewActive();
         let hudActive = settings.isHudActive();
         let debugActive = settings.debugOverlay && this.debugOverlayEl !== null;
@@ -1418,7 +1430,7 @@ class PointerHandler {
         this.ensureTxCapacity(count);
         let view = this.txView;
         let written = 0;
-        let isLeave = eventType === "pointerleave" || eventType === "pointerout" || eventType === "pointercancel";
+        let isLeave = evTypeByte === PointerEventCode.LEAVE || evTypeByte === PointerEventCode.CANCEL;
 
         for (let i = 0; i < count; i++) {
             let ev = rawEvents[i];
@@ -1442,10 +1454,10 @@ class PointerHandler {
             // Preserve outer buttons if Safari coalesced sub-event omits it while pressure > 0
             let evButtons = ev.buttons || (pressure > 0 ? event.buttons : 0);
             let evPointerType = ev.pointerType || event.pointerType || "pen";
-            let isContact = (evButtons & 1) !== 0 || eventType === "pointerdown" || pressure > 0;
+            let isContact = (evButtons & 1) !== 0 || evTypeByte === PointerEventCode.DOWN || pressure > 0;
 
             if (i === count - 1) {
-                this.setDrawingUi(isContact && !isLeave && eventType !== "pointerup");
+                this.setDrawingUi(isContact && !isLeave && evTypeByte !== PointerEventCode.UP);
             }
 
             if (hudActive && i === count - 1) {
@@ -1458,35 +1470,45 @@ class PointerHandler {
             }
 
             if (previewActive) {
-                if (eventType === "pointerdown" || (isMove && isContact)) {
+                if (evTypeByte === PointerEventCode.DOWN || (isMove && isContact)) {
                     tabletEngine.addPoint(ev.pointerId, cssX, cssY, pressure, nowMs);
-                } else if (eventType === "pointerup" || eventType === "pointercancel" || eventType === "pointerleave") {
+                } else if (evTypeByte === PointerEventCode.UP || isLeave) {
                     tabletEngine.endStroke(ev.pointerId);
                 }
             }
 
-            let rawTiltX = (typeof ev.tiltX === "number" ? ev.tiltX : event.tiltX) || 0;
-            let rawTiltY = (typeof ev.tiltY === "number" ? ev.tiltY : event.tiltY) || 0;
-            let rawTwist = (typeof ev.twist === "number" ? ev.twist : (typeof event.twist === "number" ? event.twist : 0)) || 0;
-
+            let rawTiltX = 0;
+            let rawTiltY = 0;
+            let rawTwist = 0;
             let tx = 0;
             let ty = 0;
             let outTwist = TWIST_DISABLED;
             if (evPointerType === "pen") {
-                this.angleFilter.process(
-                    rawTwist,
-                    rawTiltX,
-                    rawTiltY,
-                    ev.timeStamp || nowMs,
-                    rotSens,
-                    tiltSens,
-                    angleSmooth
-                );
-                tx = this.angleFilter.outTiltX;
-                ty = this.angleFilter.outTiltY;
-                outTwist = this.angleFilter.outTwist;
-                if (isLeave && i === count - 1) {
+                if (anglesEnabled || debugActive) {
+                    rawTiltX = (typeof ev.tiltX === "number" ? ev.tiltX : event.tiltX) || 0;
+                    rawTiltY = (typeof ev.tiltY === "number" ? ev.tiltY : event.tiltY) || 0;
+                    rawTwist = (typeof ev.twist === "number" ? ev.twist : (typeof event.twist === "number" ? event.twist : 0)) || 0;
+                }
+                if (anglesEnabled) {
+                    this.angleFilter.process(
+                        rawTwist,
+                        rawTiltX,
+                        rawTiltY,
+                        ev.timeStamp || nowMs,
+                        rotSens,
+                        tiltSens,
+                        angleSmooth
+                    );
+                    tx = this.angleFilter.outTiltX;
+                    ty = this.angleFilter.outTiltY;
+                    outTwist = this.angleFilter.outTwist;
+                    if (isLeave && i === count - 1) {
+                        this.angleFilter.onLeave();
+                    }
+                } else if (this.angleFilter.hasTwistAnchor || this.angleFilter.hasTiltAnchor) {
                     this.angleFilter.onLeave();
+                    this.angleFilter.smoothedTiltX = 0;
+                    this.angleFilter.smoothedTiltY = 0;
                 }
             }
 
@@ -1599,6 +1621,18 @@ let pointerHandler: PointerHandler;
 let activeWs: WebSocket | null = null;
 let reconnectTimer: any = null;
 let reconnectDelayMs: number = 2000;
+let reconnectAttempts: number = 0;
+let reconnectPaused: boolean = false;
+const MAX_AUTO_RECONNECT_ATTEMPTS = 5;
+
+function retryConnect(shortBudget: boolean) {
+    reconnectPaused = false;
+    reconnectDelayMs = 2000;
+    reconnectAttempts = shortBudget ? MAX_AUTO_RECONNECT_ATTEMPTS - 1 : 0;
+    if (!activeWs || activeWs.readyState === WebSocket.CLOSED) {
+        init();
+    }
+}
 
 function init() {
     if (!hudOverlay) {
@@ -1622,6 +1656,8 @@ function init() {
 
     ws.onopen = () => {
         reconnectDelayMs = 2000;
+        reconnectAttempts = 0;
+        reconnectPaused = false;
         log(LogLevel.INFO, "Connected to Weylus tablet server");
         if (!settings) {
             settings = new Settings(ws);
@@ -1693,9 +1729,15 @@ function init() {
         if (document.visibilityState === "hidden") {
             return;
         }
+        if (reconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS) {
+            reconnectPaused = true;
+            log(LogLevel.WARN, "WebSocket disconnected. Auto-reconnect paused; tap screen or return to foreground to retry.");
+            return;
+        }
+        reconnectAttempts++;
         let delay = reconnectDelayMs;
         reconnectDelayMs = Math.min(15000, reconnectDelayMs * 2);
-        log(LogLevel.WARN, `WebSocket disconnected. Reconnecting in ${(delay / 1000).toFixed(0)}s...`);
+        log(LogLevel.WARN, `WebSocket disconnected. Reconnecting in ${(delay / 1000).toFixed(0)}s (${reconnectAttempts}/${MAX_AUTO_RECONNECT_ATTEMPTS})...`);
         reconnectTimer = setTimeout(() => init(), delay);
     };
 }
@@ -1707,9 +1749,18 @@ document.addEventListener("visibilitychange", () => {
             reconnectTimer = null;
         }
     } else if (document.visibilityState === "visible") {
-        reconnectDelayMs = 2000;
-        if (!activeWs || activeWs.readyState === WebSocket.CLOSED) {
-            init();
-        }
+        retryConnect(false);
     }
 });
+
+window.addEventListener("online", () => {
+    if (document.visibilityState === "visible") {
+        retryConnect(false);
+    }
+});
+
+window.addEventListener("pointerdown", () => {
+    if (reconnectPaused && document.visibilityState === "visible") {
+        retryConnect(true);
+    }
+}, { passive: true });

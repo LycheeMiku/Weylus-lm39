@@ -8,6 +8,9 @@
         --accent-hover: #2563eb;
         --hud-bg: rgba(31, 41, 55, 0.85);
         --hud-border: rgba(55, 65, 81, 0.8);
+        --letterbox-bg: #0a0e17;
+        --pattern-dot: rgba(160, 160, 160, 0.25);
+        --pattern-grid: rgba(160, 160, 160, 0.12);
     }
 }
 
@@ -21,6 +24,9 @@
         --accent-hover: #1d4ed8;
         --hud-bg: rgba(255, 255, 255, 0.85);
         --hud-border: rgba(229, 231, 235, 0.8);
+        --letterbox-bg: #929496;
+        --pattern-dot: rgba(160, 160, 160, 0.25);
+        --pattern-grid: rgba(160, 160, 160, 0.12);
     }
 }
 
@@ -55,6 +61,11 @@ body.eco-mode main#main {
     background: #000000;
 }
 
+body.oled-bg {
+    --pattern-dot: rgba(160, 160, 160, 0.20);
+    --pattern-grid: rgba(160, 160, 160, 0.10);
+}
+
 body.eco-mode #hud_overlay:not(.disconnected-force) {
     display: none !important;
 }
@@ -63,7 +74,6 @@ body.eco-mode .sidebar-toggle-btn {
     background: rgba(20, 20, 20, 0.85);
     border-color: rgba(60, 60, 60, 0.5);
     color: rgba(160, 160, 160, 0.7);
-    box-shadow: none;
 }
 
 body.drawing .sidebar-toggle-btn {
@@ -82,14 +92,54 @@ main#main {
     -webkit-user-select: none;
 }
 
-canvas#bg_canvas {
+main#main.has-letterbox {
+    background: var(--letterbox-bg);
+}
+
+body.oled-bg main#main.has-letterbox,
+body.eco-mode main#main.has-letterbox {
+    background: #000000;
+}
+
+#active_area {
     position: absolute;
     left: 0;
     top: 0;
     width: 100%;
     height: 100%;
-    display: block;
     pointer-events: none;
+    background-color: var(--background-color-2);
+}
+
+body.oled-bg #active_area,
+body.eco-mode #active_area {
+    background-color: #000000;
+}
+
+#active_area.has-border {
+    border: 2px solid rgba(59, 130, 246, 0.55);
+}
+
+body.eco-mode #active_area.has-border {
+    border: 1px solid rgba(59, 130, 246, 0.22);
+}
+
+body[data-bg="dots"] #active_area,
+body[data-bg="oled_dots"] #active_area {
+    background-image: radial-gradient(circle, var(--pattern-dot) 1.5px, transparent 1.5px);
+    background-size: 32px 32px;
+}
+
+body[data-bg="grid"] #active_area,
+body[data-bg="oled_grid"] #active_area {
+    background-image:
+        linear-gradient(to right, var(--pattern-grid) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--pattern-grid) 1px, transparent 1px);
+    background-size: 32px 32px;
+}
+
+body.eco-mode #active_area {
+    background-image: none;
 }
 
 canvas#tablet_canvas {
@@ -117,7 +167,6 @@ canvas#tablet_canvas {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     pointer-events: none;
     z-index: 10;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
     contain: layout style paint;
 }
 
@@ -131,7 +180,6 @@ body.lefty #hud_overlay {
     gap: 0;
     padding: 3px 6px;
     font-size: 10px;
-    box-shadow: none;
 }
 
 #hud_overlay.status-only #hud_monitor,
@@ -239,7 +287,6 @@ body.lefty #hud_overlay {
     z-index: 20;
     padding: 0;
     margin: 0;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
 }
 
 .sidebar-toggle-btn.dock-edge {
@@ -334,7 +381,6 @@ body.lefty #settings {
     padding: 0;
     margin: 0;
     opacity: 0.7;
-    transition: opacity 0.2s, background 0.2s;
 }
 
 .sidebar-close-btn:hover {
@@ -351,7 +397,6 @@ body.lefty #settings {
     box-sizing: border-box;
     touch-action: pan-y;
     overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
 }
 
 input[type='text'], select {
@@ -366,6 +411,11 @@ input[type='text'], select {
     width: 100%;
     box-sizing: border-box;
     font-size: 13px;
+}
+
+select:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
 }
 
 input[type='range'] {
@@ -385,7 +435,6 @@ button {
     width: 100%;
     margin-top: 6px;
     box-sizing: border-box;
-    transition: background 0.2s;
     font-size: 13px;
 }
 
@@ -421,7 +470,8 @@ section label input[type="checkbox"] {
 
 #log {
     max-width: 100%;
-    overflow-x: auto;
+    max-height: 180px;
+    overflow: auto;
     touch-action: pan-x pan-y;
     user-select: text;
     background: var(--background-color-2);

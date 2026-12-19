@@ -7,8 +7,38 @@ use winapi::shared::dxgi::{
 
 use winapi::shared::windef::*;
 use winapi::shared::winerror::*;
+use winapi::um::wingdi::DEVMODEW;
 use winapi::um::winuser::*;
 use wio::com::ComPtr;
+
+pub fn normalize_refresh_hz(raw_hz: u32) -> u32 {
+    match raw_hz {
+        59 => 60,
+        119 => 120,
+        143 => 144,
+        164 => 165,
+        239 => 240,
+        359 => 360,
+        other => other,
+    }
+}
+
+pub fn query_display_refresh_hz(device_name: &[u16]) -> Option<u32> {
+    if device_name.is_empty() || device_name[0] == 0 {
+        return None;
+    }
+    unsafe {
+        let mut dm: DEVMODEW = mem::zeroed();
+        dm.dmSize = mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(device_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+            && dm.dmDisplayFrequency > 1
+        {
+            Some(normalize_refresh_hz(dm.dmDisplayFrequency))
+        } else {
+            None
+        }
+    }
+}
 
 // from https://github.com/bryal/dxgcap-rs/blob/009b746d1c19c4c10921dd469eaee483db6aa002/src/lib.r
 fn hr_failed(hr: HRESULT) -> bool {
@@ -90,5 +120,45 @@ impl WinCtx {
     }
     pub fn get_union_rect(&self) -> &RECT {
         &self.union_rect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_refresh_hz() {
+        assert_eq!(normalize_refresh_hz(59), 60);
+        assert_eq!(normalize_refresh_hz(60), 60);
+        assert_eq!(normalize_refresh_hz(119), 120);
+        assert_eq!(normalize_refresh_hz(143), 144);
+        assert_eq!(normalize_refresh_hz(164), 165);
+        assert_eq!(normalize_refresh_hz(239), 240);
+        assert_eq!(normalize_refresh_hz(359), 360);
+        assert_eq!(normalize_refresh_hz(75), 75);
+    }
+
+    #[test]
+    fn test_query_current_monitors_refresh_hz() {
+        let ctx = WinCtx::new();
+        for o in ctx.get_outputs() {
+            let hz = query_display_refresh_hz(&o.DeviceName);
+            assert!(
+                matches!(hz, Some(r) if (24..=1000).contains(&r)),
+                "unexpected monitor refresh rate: {hz:?}"
+            );
+        }
+        let capturables = crate::capturable::get_capturables();
+        if !ctx.get_outputs().is_empty() {
+            assert!(!capturables.is_empty());
+            for c in &capturables {
+                assert!(
+                    c.name().contains("Hz"),
+                    "expected capturable name to include refresh rate: {}",
+                    c.name()
+                );
+            }
+        }
     }
 }

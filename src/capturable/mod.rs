@@ -127,7 +127,7 @@ pub fn get_capturables(
     #[cfg(target_os = "windows")]
     {
         use crate::capturable::captrs_capture::CaptrsCapturable;
-        use crate::capturable::win_ctx::WinCtx;
+        use crate::capturable::win_ctx::{query_display_refresh_hz, WinCtx};
         let winctx = WinCtx::new();
         let union_rect = winctx.get_union_rect().clone();
 
@@ -143,14 +143,17 @@ pub fn get_capturables(
             )
         });
 
+        let mut max_hz: u32 = 60;
         for (i, o) in outputs.iter().enumerate() {
             let is_primary = o.DesktopCoordinates.left == 0 && o.DesktopCoordinates.top == 0;
             let w = (o.DesktopCoordinates.right - o.DesktopCoordinates.left).abs();
             let h = (o.DesktopCoordinates.bottom - o.DesktopCoordinates.top).abs();
+            let hz = query_display_refresh_hz(&o.DeviceName).unwrap_or(60);
+            max_hz = max_hz.max(hz);
             let primary_tag = if is_primary { " [Primary]" } else { "" };
             let captr = CaptrsCapturable::new(
                 (i + 1) as u8,
-                format!("Display {} ({}x{}){}", i + 1, w, h, primary_tag),
+                format!("Display {} ({}x{} @ {}Hz){}", i + 1, w, h, hz, primary_tag),
                 o.DesktopCoordinates,
                 union_rect,
             );
@@ -162,7 +165,7 @@ pub fn get_capturables(
             let total_h = (union_rect.bottom - union_rect.top).abs();
             capturables.push(Box::new(CaptrsCapturable::new(
                 0,
-                format!("All Displays ({}x{} Span)", total_w, total_h),
+                format!("All Displays ({}x{} @ {}Hz Span)", total_w, total_h, max_hz),
                 union_rect,
                 union_rect,
             )));
