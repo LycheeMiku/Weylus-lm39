@@ -1614,10 +1614,89 @@ class PointerHandler {
     }
 }
 
+class ScreenWakeLock {
+    sentinel: any = null;
+    shouldHold: boolean = false;
+    requestInFlight: boolean = false;
+    loggedUnsupported: boolean = false;
+
+    isSupported(): boolean {
+        let nav: any = typeof navigator !== "undefined" ? navigator : null;
+        return !!(nav && nav.wakeLock && typeof nav.wakeLock.request === "function");
+    }
+
+    needsAcquire(): boolean {
+        return this.shouldHold &&
+            this.sentinel === null &&
+            !this.requestInFlight &&
+            document.visibilityState === "visible" &&
+            this.isSupported();
+    }
+
+    setActive(active: boolean) {
+        this.shouldHold = active;
+        if (active) {
+            this.acquire();
+        } else {
+            this.release();
+        }
+    }
+
+    acquire() {
+        if (!this.shouldHold || this.sentinel !== null || this.requestInFlight) {
+            return;
+        }
+        if (document.visibilityState !== "visible") {
+            return;
+        }
+        if (!this.isSupported()) {
+            if (!this.loggedUnsupported) {
+                this.loggedUnsupported = true;
+                log(LogLevel.DEBUG, "Screen Wake Lock API unavailable (requires HTTPS secure context)");
+            }
+            return;
+        }
+        this.requestInFlight = true;
+        (navigator as any).wakeLock.request("screen").then(
+            (sentinel: any) => {
+                this.requestInFlight = false;
+                if (!this.shouldHold || document.visibilityState !== "visible") {
+                    if (sentinel && typeof sentinel.release === "function") {
+                        sentinel.release().catch(() => {});
+                    }
+                    return;
+                }
+                this.sentinel = sentinel;
+                if (sentinel && typeof sentinel.addEventListener === "function") {
+                    sentinel.addEventListener("release", () => {
+                        if (this.sentinel === sentinel) {
+                            this.sentinel = null;
+                        }
+                    });
+                }
+                log(LogLevel.DEBUG, "Screen Wake Lock acquired");
+            },
+            (err: any) => {
+                this.requestInFlight = false;
+                log(LogLevel.DEBUG, `Screen Wake Lock request skipped: ${err?.name || err}`);
+            }
+        );
+    }
+
+    release() {
+        let s = this.sentinel;
+        this.sentinel = null;
+        if (s && typeof s.release === "function") {
+            s.release().catch(() => {});
+        }
+    }
+}
+
 let settings: Settings;
 let hudOverlay: HudOverlay;
 let tabletEngine: TabletEngine;
 let pointerHandler: PointerHandler;
+const screenWakeLock = new ScreenWakeLock();
 let activeWs: WebSocket | null = null;
 let reconnectTimer: any = null;
 let reconnectDelayMs: number = 2000;
@@ -1677,6 +1756,7 @@ function init() {
         }
 
         hudOverlay.setDisconnected(false);
+        screenWakeLock.setActive(true);
         ws.send('"GetCapturableList"');
     };
 
@@ -1731,6 +1811,7 @@ function init() {
         }
         if (reconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS) {
             reconnectPaused = true;
+            screenWakeLock.setActive(false);
             log(LogLevel.WARN, "WebSocket disconnected. Auto-reconnect paused; tap screen or return to foreground to retry.");
             return;
         }
@@ -1748,9 +1829,17 @@ document.addEventListener("visibilitychange", () => {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
         }
+        screenWakeLock.release();
     } else if (document.visibilityState === "visible") {
         retryConnect(false);
+        if (screenWakeLock.shouldHold) {
+            screenWakeLock.acquire();
+        }
     }
+});
+
+window.addEventListener("pagehide", () => {
+    screenWakeLock.release();
 });
 
 window.addEventListener("online", () => {
@@ -1762,5 +1851,8 @@ window.addEventListener("online", () => {
 window.addEventListener("pointerdown", () => {
     if (reconnectPaused && document.visibilityState === "visible") {
         retryConnect(true);
+    }
+    if (screenWakeLock.needsAcquire()) {
+        screenWakeLock.acquire();
     }
 }, { passive: true });

@@ -583,7 +583,8 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
                     write_config(&config);
 
                     let lan_ip = get_lan_ip(config.bind_address);
-                    let mut url_string = format!("http://{}:{}", lan_ip, config.web_port);
+                    let scheme = if config.enable_https { "https" } else { "http" };
+                    let mut url_string = format!("{}://{}:{}", scheme, lan_ip, config.web_port);
                     if let Some(access_code) = &config.access_code {
                         url_string.push_str("?access_code=");
                         url_string.push_str(

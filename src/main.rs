@@ -25,6 +25,7 @@ mod gui;
 mod input;
 mod log;
 mod protocol;
+mod tls;
 mod video;
 mod web;
 mod websocket;

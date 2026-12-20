@@ -4,7 +4,7 @@ use handlebars::Handlebars;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use hyper::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -39,6 +39,53 @@ pub const INDEX_HTML: &str = std::include_str!("../www/templates/index.html");
 pub const ACCESS_HTML: &str = std::include_str!("../www/static/access_code.html");
 pub const STYLE_CSS: &str = std::include_str!("../www/static/style.css");
 pub const LIB_JS: &str = std::include_str!("../www/static/lib.js");
+
+const CERT_SETUP_HTML: &str = r##"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Weylus HTTPS 证书安装 / CA Setup</title>
+<style>
+  :root { color-scheme: dark light; }
+  body { margin: 0; padding: 24px 18px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #111827; color: #f3f4f6; display: flex; justify-content: center; }
+  .card { max-width: 440px; width: 100%; background: #1f2937; border: 1px solid #374151; border-radius: 14px; padding: 22px 20px; }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  p.sub { margin: 0 0 18px; font-size: 13px; color: #9ca3af; line-height: 1.5; }
+  .btn { display: block; text-align: center; text-decoration: none; padding: 12px 16px; border-radius: 10px; font-weight: 600; font-size: 15px; margin: 10px 0; }
+  .btn-primary { background: #2563eb; color: #fff; }
+  .btn-secondary { background: #16a34a; color: #fff; }
+  ol { margin: 16px 0; padding-left: 20px; font-size: 14px; line-height: 1.7; color: #e5e7eb; }
+  li { margin-bottom: 8px; }
+  b { color: #93c5fd; }
+  .note { font-size: 12px; color: #9ca3af; margin-top: 12px; line-height: 1.5; }
+  @media (prefers-color-scheme: light) {
+    body { background: #f3f4f6; color: #111827; }
+    .card { background: #fff; border-color: #e5e7eb; }
+    ol { color: #1f2937; }
+    b { color: #1d4ed8; }
+    p.sub, .note { color: #4b5563; }
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Weylus HTTPS 证书安装</h1>
+  <p class="sub">仅需在 iPad 信任一次本机证书，之后扫码打开 <b>HTTPS</b> 零安全警告，并自动启用原生屏幕常亮（更换 Wi-Fi/IP 无需重装）。</p>
+  <a class="btn btn-primary" href="/ca.crt">1. 下载信任证书 (Weylus Local CA)</a>
+  <ol>
+    <li>点击上方按钮后，在弹窗中选择 <b>允许</b> 下载描述文件。</li>
+    <li>打开 iPad <b>设置 → 通用 → VPN与设备管理</b>，安装 <b>Weylus Local CA</b>。</li>
+    <li>打开 <b>设置 → 通用 → 关于本机 → 证书信任设置</b>，开启 <b>Weylus Local CA</b> 的完全信任。</li>
+  </ol>
+  <a class="btn btn-secondary" id="open_https" href="#">2. 完成信任，打开 Weylus (HTTPS)</a>
+  <p class="note">Only required once per iPad. Settings → General → VPN &amp; Device Management → Install Profile → Settings → General → About → Certificate Trust Settings → Enable Weylus Local CA.</p>
+</div>
+<script>
+  document.getElementById("open_https").href = "https://" + location.host + "/" + location.search;
+</script>
+</body>
+</html>"##;
 
 #[derive(Serialize)]
 struct IndexTemplateContext {
@@ -338,6 +385,41 @@ async fn serve(
         )
         .await
         .map(|r| r.boxed())),
+        "/ca.crt" => {
+            if let Some(ca_der) = context.ca_cert_der.as_ref() {
+                let mut resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, "application/x-x509-ca-cert")
+                    .header(
+                        CONTENT_DISPOSITION,
+                        "attachment; filename=\"Weylus-Local-CA.cer\"",
+                    )
+                    .header(CACHE_CONTROL, "no-cache");
+                if let Some(ca_hash) = context.ca_hash.as_deref() {
+                    resp = resp.header(ETAG, format!("\"{ca_hash}\""));
+                }
+                Ok(resp
+                    .body(Full::new(Bytes::from(ca_der.clone())).boxed())
+                    .unwrap())
+            } else {
+                Ok(response_not_found().map(|r| r.boxed()))
+            }
+        }
+        "/cert" => {
+            if context.ca_cert_der.is_some() {
+                let hash = fnv1a_64_hex(CERT_SETUP_HTML.as_bytes());
+                Ok(build_cached_response(
+                    CERT_SETUP_HTML,
+                    "text/html; charset=utf-8",
+                    &hash,
+                    false,
+                    if_none_match.as_deref(),
+                )
+                .map(|r| r.boxed()))
+            } else {
+                Ok(response_not_found().map(|r| r.boxed()))
+            }
+        }
         _ => Ok(response_not_found().map(|r| r.boxed())),
     }
 }
@@ -345,6 +427,7 @@ async fn serve(
 #[derive(Clone)]
 pub struct WebServerConfig {
     pub bind_addr: SocketAddr,
+    pub enable_https: bool,
     pub access_code: Option<String>,
     pub custom_index_html: Option<PathBuf>,
     pub custom_access_html: Option<PathBuf>,
@@ -359,6 +442,8 @@ struct Context<'a> {
     access_hash: String,
     style_hash: String,
     lib_hash: String,
+    ca_cert_der: Option<Vec<u8>>,
+    ca_hash: Option<String>,
 }
 
 pub fn run(
@@ -380,6 +465,8 @@ pub fn run(
         access_hash: fnv1a_64_hex(ACCESS_HTML.as_bytes()),
         style_hash: fnv1a_64_hex(STYLE_CSS.as_bytes()),
         lib_hash: fnv1a_64_hex(LIB_JS.as_bytes()),
+        ca_cert_der: None,
+        ca_hash: None,
     };
     std::thread::spawn(move || {
         // Single-threaded Tokio event loop: zero worker pool overhead for LAN tablet IO
@@ -417,13 +504,77 @@ fn format_bind_error(addr: SocketAddr, err: &std::io::Error) -> String {
     }
 }
 
+async fn serve_http1<I>(
+    io: I,
+    remote_address: SocketAddr,
+    context: Arc<Context<'static>>,
+    sender_ui: mpsc::Sender<Web2UiMessage>,
+    num_clients: Arc<AtomicUsize>,
+    semaphore_websocket_shutdown: Arc<tokio::sync::Semaphore>,
+    notify_disconnect: Arc<tokio::sync::Notify>,
+    broadcast_shutdown: Arc<tokio::sync::Notify>,
+) where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let conn = http1::Builder::new().serve_connection(
+        io,
+        service_fn({
+            move |req| {
+                let context = context.clone();
+                let num_clients = num_clients.clone();
+                let semaphore_websocket_shutdown = semaphore_websocket_shutdown.clone();
+                let notify_disconnect = notify_disconnect.clone();
+                serve(
+                    remote_address,
+                    req,
+                    context,
+                    sender_ui.clone(),
+                    num_clients,
+                    semaphore_websocket_shutdown,
+                    notify_disconnect,
+                )
+            }
+        }),
+    );
+
+    let conn = conn.with_upgrades();
+
+    tokio::select! {
+        conn = conn => match conn {
+            Ok(_) => (),
+            Err(err) => {
+                debug!("Connection ended ({remote_address}): {err}.")
+            }
+        },
+        _ = broadcast_shutdown.notified() => {
+            info!("Closing connection to: {remote_address}.");
+        }
+    }
+}
+
 async fn run_server(
-    context: Context<'static>,
+    mut context: Context<'static>,
     sender_ui: tokio::sync::mpsc::Sender<Web2UiMessage>,
     sender_startup: oneshot::Sender<WebStartUpMessage>,
     notify_shutdown: Arc<tokio::sync::Notify>,
 ) {
     let addr = context.web_config.bind_addr;
+
+    let tls_acceptor = if context.web_config.enable_https {
+        let tls_material = match crate::tls::init_tls(addr.ip()) {
+            Ok(mat) => mat,
+            Err(err) => {
+                error!("Failed to initialize HTTPS TLS: {err}");
+                let _ = sender_startup.send(WebStartUpMessage::Error(err));
+                return;
+            }
+        };
+        context.ca_hash = Some(fnv1a_64_hex(&tls_material.ca_cert_der));
+        context.ca_cert_der = Some(tls_material.ca_cert_der);
+        Some(tls_material.acceptor)
+    } else {
+        None
+    };
 
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -490,49 +641,80 @@ async fn run_server(
 
         debug!(address = ?remote_address, "Client connected.");
 
-        let io = TokioIo::new(tcp);
-
         let sender_ui = sender_ui.clone();
         let broadcast_shutdown = broadcast_shutdown.clone();
         let context = context.clone();
         let num_clients = num_clients.clone();
         let semaphore_websocket_shutdown = semaphore_websocket_shutdown.clone();
         let notify_disconnect = notify_disconnect.clone();
+        let tls_acceptor = tls_acceptor.clone();
 
         tokio::task::spawn(async move {
-            let conn = http1::Builder::new().serve_connection(
-                io,
-                service_fn({
-                    move |req| {
-                        let context = context.clone();
-                        let num_clients = num_clients.clone();
-                        let semaphore_websocket_shutdown = semaphore_websocket_shutdown.clone();
-                        let notify_disconnect = notify_disconnect.clone();
-                        serve(
+            let Some(tls_acceptor) = tls_acceptor else {
+                serve_http1(
+                    TokioIo::new(tcp),
+                    remote_address,
+                    context,
+                    sender_ui,
+                    num_clients,
+                    semaphore_websocket_shutdown,
+                    notify_disconnect,
+                    broadcast_shutdown,
+                )
+                .await;
+                return;
+            };
+
+            // Same-port TLS/HTTP auto-detect: 0x16 is TLS Handshake ClientHello
+            let mut first_byte = [0u8; 1];
+            let peek_res = tokio::time::timeout(Duration::from_secs(5), tcp.peek(&mut first_byte)).await;
+            let is_tls = match peek_res {
+                Ok(Ok(1)) => first_byte[0] == 0x16,
+                Ok(Ok(_)) => return,
+                Ok(Err(err)) => {
+                    debug!("Peek failed ({remote_address}): {err}.");
+                    return;
+                }
+                Err(_) => {
+                    debug!("Connection peek timed out ({remote_address}).");
+                    return;
+                }
+            };
+
+            if is_tls {
+                match tokio::time::timeout(Duration::from_secs(10), tls_acceptor.accept(tcp)).await {
+                    Ok(Ok(tls_stream)) => {
+                        serve_http1(
+                            TokioIo::new(tls_stream),
                             remote_address,
-                            req,
                             context,
-                            sender_ui.clone(),
+                            sender_ui,
                             num_clients,
                             semaphore_websocket_shutdown,
                             notify_disconnect,
+                            broadcast_shutdown,
                         )
+                        .await;
                     }
-                }),
-            );
-
-            let conn = conn.with_upgrades();
-
-            tokio::select! {
-                conn = conn => match conn {
-                    Ok(_) => (),
-                    Err(err) => {
-                        warn!("Error polling connection ({remote_address}): {err}.")
+                    Ok(Err(err)) => {
+                        debug!("TLS handshake failed ({remote_address}): {err}.");
                     }
-                },
-                _ = broadcast_shutdown.notified() => {
-                    info!("Closing connection to: {remote_address}.");
+                    Err(_) => {
+                        debug!("TLS handshake timed out ({remote_address}).");
+                    }
                 }
+            } else {
+                serve_http1(
+                    TokioIo::new(tcp),
+                    remote_address,
+                    context,
+                    sender_ui,
+                    num_clients,
+                    semaphore_websocket_shutdown,
+                    notify_disconnect,
+                    broadcast_shutdown,
+                )
+                .await;
             }
         });
     }

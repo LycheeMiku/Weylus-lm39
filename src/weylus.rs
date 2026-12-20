@@ -57,6 +57,7 @@ impl Weylus {
             self.notify_shutdown.clone(),
             WebServerConfig {
                 bind_addr: SocketAddr::new(config.bind_address, config.web_port),
+                enable_https: config.enable_https,
                 access_code: config.access_code.clone(),
                 custom_index_html: config.custom_index_html.clone(),
                 custom_access_html: config.custom_access_html.clone(),

@@ -93,6 +93,9 @@ pub struct Config {
     pub bind_address: IpAddr,
     #[arg(long, default_value = "17010", help = "Web port")]
     pub web_port: u16,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, help = "Enable HTTPS (required for iPad Screen Wake Lock).")]
+    #[serde(default = "default_true")]
+    pub enable_https: bool,
     #[cfg(target_os = "linux")]
     #[arg(
         long,

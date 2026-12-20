@@ -45,6 +45,8 @@ const ID_EDIT_URL: i32 = 1011;
 const ID_BTN_COPY: i32 = 1012;
 const ID_STATIC_STATUS: i32 = 1013;
 const ID_RICHEDIT_LOG: i32 = 1014;
+const ID_COMBO_PROTOCOL: i32 = 1015;
+const ID_BTN_CA_QR: i32 = 1016;
 
 // Custom window messages & timers
 const WM_APP_LOG_LINE: UINT = WM_APP + 1;
@@ -371,6 +373,9 @@ struct AppState {
     edit_bind_addr: HWND,
     lbl_port: HWND,
     edit_port: HWND,
+    lbl_protocol: HWND,
+    combo_protocol: HWND,
+    btn_ca_qr: HWND,
     lbl_log_level: HWND,
     combo_log_level: HWND,
     check_auto_start: HWND,
@@ -393,6 +398,8 @@ struct AppState {
     is_running: bool,
     status_color: COLORREF,
     current_url: String,
+    ca_cert_url: String,
+    showing_ca_qr: bool,
     qr_data: Option<QrMatrix>,
 
     // Shared queues for cross-thread PostMessageW
@@ -471,6 +478,9 @@ impl AppState {
             self.edit_bind_addr,
             self.lbl_port,
             self.edit_port,
+            self.lbl_protocol,
+            self.combo_protocol,
+            self.btn_ca_qr,
             self.lbl_log_level,
             self.combo_log_level,
             self.check_auto_start,
@@ -502,27 +512,31 @@ impl AppState {
             }
         };
 
-        // Left column: pinned exact coordinates
+        // Left column: pinned exact coordinates (fits cleanly inside 560x308 compact frame)
         mv(self.lbl_access_code, 16, 18, 86, 24);
         mv(self.edit_access_code, 108, 18, 182, 24);
 
-        mv(self.lbl_bind_addr, 16, 50, 86, 24);
-        mv(self.edit_bind_addr, 108, 50, 182, 24);
+        mv(self.lbl_bind_addr, 16, 48, 86, 24);
+        mv(self.edit_bind_addr, 108, 48, 182, 24);
 
-        mv(self.lbl_port, 16, 82, 86, 24);
-        mv(self.edit_port, 108, 82, 182, 24);
+        mv(self.lbl_port, 16, 78, 86, 24);
+        mv(self.edit_port, 108, 78, 182, 24);
 
-        mv(self.lbl_log_level, 16, 114, 86, 24);
-        mv(self.combo_log_level, 108, 114, 182, 160);
+        mv(self.lbl_protocol, 16, 108, 86, 24);
+        mv(self.combo_protocol, 108, 108, 114, 120);
+        mv(self.btn_ca_qr, 228, 108, 62, 24);
 
-        mv(self.check_auto_start, 108, 148, 92, 22);
-        mv(self.check_enable_log, 206, 148, 90, 22);
+        mv(self.lbl_log_level, 16, 138, 86, 24);
+        mv(self.combo_log_level, 108, 138, 182, 160);
 
-        mv(self.btn_toggle, 108, 178, 182, 32);
+        mv(self.check_auto_start, 108, 170, 92, 22);
+        mv(self.check_enable_log, 206, 170, 90, 22);
 
-        mv(self.sep_line, 16, 226, 274, 2);
-        mv(self.link_upstream, 16, 240, 286, 20);
-        mv(self.link_fork, 16, 264, 286, 20);
+        mv(self.btn_toggle, 108, 198, 182, 30);
+
+        mv(self.sep_line, 16, 238, 274, 2);
+        mv(self.link_upstream, 16, 248, 286, 20);
+        mv(self.link_fork, 16, 270, 286, 20);
 
         // Right column: QR box flush with URL/Copy/Status right edge (x = 324..544, 16px right margin)
         mv(self.qr_canvas, 324, 18, 220, 220);
@@ -738,6 +752,45 @@ impl AppState {
         }
     }
 
+    fn on_protocol_changed(&mut self) {
+        let idx = unsafe { SendMessageW(self.combo_protocol, CB_GETCURSEL, 0, 0) as i32 };
+        if idx >= 0 {
+            self.config.enable_https = idx == 0;
+            write_config(&self.config);
+            info!(
+                "Protocol changed to {}",
+                if self.config.enable_https { "HTTPS" } else { "HTTP" }
+            );
+        }
+    }
+
+    fn toggle_ca_qr(&mut self) {
+        if !self.is_running || !self.config.enable_https || self.ca_cert_url.is_empty() {
+            return;
+        }
+        self.showing_ca_qr = !self.showing_ca_qr;
+        let display_url = if self.showing_ca_qr {
+            set_window_text(self.btn_ca_qr, "Back QR");
+            &self.ca_cert_url
+        } else {
+            set_window_text(self.btn_ca_qr, "CA Cert");
+            &self.current_url
+        };
+        self.qr_data = QrMatrix::from_url(display_url);
+        set_window_text(self.edit_url, display_url);
+        unsafe {
+            InvalidateRect(self.qr_canvas, null(), 1);
+        }
+    }
+
+    fn active_display_url(&self) -> &str {
+        if self.showing_ca_qr && !self.ca_cert_url.is_empty() {
+            &self.ca_cert_url
+        } else {
+            &self.current_url
+        }
+    }
+
     fn on_auto_start_changed(&mut self) {
         let checked = unsafe { SendMessageW(self.check_auto_start, BM_GETCHECK, 0, 0) } == BST_CHECKED as isize;
         self.config.auto_start = checked;
@@ -778,6 +831,10 @@ impl AppState {
             };
             self.config.bind_address = bind_addr;
             self.config.web_port = web_port;
+            let proto_idx = unsafe { SendMessageW(self.combo_protocol, CB_GETCURSEL, 0, 0) as i32 };
+            if proto_idx >= 0 {
+                self.config.enable_https = proto_idx == 0;
+            }
             self.config.auto_start =
                 unsafe { SendMessageW(self.check_auto_start, BM_GETCHECK, 0, 0) }
                     == BST_CHECKED as isize;
@@ -823,10 +880,11 @@ impl AppState {
             write_config(&self.config);
 
             let lan_ip = get_lan_ip(self.config.bind_address);
-            let mut url_string = format!("http://{}:{}", lan_ip, self.config.web_port);
+            let scheme = if self.config.enable_https { "https" } else { "http" };
+            let mut query_suffix = String::new();
             if let Some(code) = &self.config.access_code {
-                url_string.push_str("?access_code=");
-                url_string.push_str(
+                query_suffix.push_str("?access_code=");
+                query_suffix.push_str(
                     &percent_encoding::utf8_percent_encode(
                         code,
                         percent_encoding::NON_ALPHANUMERIC,
@@ -834,19 +892,36 @@ impl AppState {
                     .to_string(),
                 );
             }
+            let url_string = format!("{}://{}:{}{}", scheme, lan_ip, self.config.web_port, query_suffix);
+            let ca_setup_url = if self.config.enable_https {
+                format!("http://{}:{}/cert{}", lan_ip, self.config.web_port, query_suffix)
+            } else {
+                String::new()
+            };
 
             self.current_url = url_string.clone();
+            self.ca_cert_url = ca_setup_url.clone();
+            self.showing_ca_qr = false;
             self.qr_data = QrMatrix::from_url(&url_string);
             set_window_text(self.edit_url, &url_string);
             set_window_text(self.btn_toggle, "Stop");
+            set_window_text(self.btn_ca_qr, "CA Cert");
             self.set_status(StatusKind::Running);
             unsafe {
                 EnableWindow(self.edit_access_code, 0);
                 EnableWindow(self.edit_bind_addr, 0);
                 EnableWindow(self.edit_port, 0);
+                EnableWindow(self.combo_protocol, 0);
+                EnableWindow(self.btn_ca_qr, if self.config.enable_https { 1 } else { 0 });
                 InvalidateRect(self.qr_canvas, null(), 1);
             }
             info!("Weylus Graphics Tablet server started on {}", url_string);
+            if self.config.enable_https {
+                info!(
+                    "iPad HTTPS CA setup (install once, or click 'CA Cert'): {}",
+                    ca_setup_url
+                );
+            }
         } else {
             if ask_confirm
                 && !confirm_dialog(
@@ -860,14 +935,19 @@ impl AppState {
             self.weylus.stop();
             self.is_running = false;
             self.current_url.clear();
+            self.ca_cert_url.clear();
+            self.showing_ca_qr = false;
             self.qr_data = None;
             set_window_text(self.edit_url, "");
             set_window_text(self.btn_toggle, "Start");
+            set_window_text(self.btn_ca_qr, "CA Cert");
             self.set_status(StatusKind::Stopped);
             unsafe {
                 EnableWindow(self.edit_access_code, 1);
                 EnableWindow(self.edit_bind_addr, 1);
                 EnableWindow(self.edit_port, 1);
+                EnableWindow(self.combo_protocol, 1);
+                EnableWindow(self.btn_ca_qr, 0);
                 InvalidateRect(self.qr_canvas, null(), 1);
             }
         }
@@ -1065,6 +1145,7 @@ unsafe extern "system" fn main_wnd_proc(
                 if ctrl == state.lbl_access_code
                     || ctrl == state.lbl_bind_addr
                     || ctrl == state.lbl_port
+                    || ctrl == state.lbl_protocol
                     || ctrl == state.lbl_log_level
                 {
                     SetBkMode(hdc, TRANSPARENT as i32);
@@ -1099,10 +1180,17 @@ unsafe extern "system" fn main_wnd_proc(
                         state.on_log_level_changed();
                         return 0;
                     }
+                    ID_COMBO_PROTOCOL if notify_code == CBN_SELCHANGE => {
+                        state.on_protocol_changed();
+                        return 0;
+                    }
+                    ID_BTN_CA_QR if notify_code == BN_CLICKED => {
+                        state.toggle_ca_qr();
+                        return 0;
+                    }
                     ID_BTN_COPY if notify_code == BN_CLICKED => {
-                        if !state.current_url.is_empty()
-                            && copy_to_clipboard(hwnd, &state.current_url)
-                        {
+                        let url = state.active_display_url().to_string();
+                        if !url.is_empty() && copy_to_clipboard(hwnd, &url) {
                             set_window_text(state.btn_copy, "Copied!");
                             SetTimer(hwnd, TIMER_COPY_RESET, 1500, None);
                         }
@@ -1331,6 +1419,33 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
             ID_EDIT_PORT,
         );
 
+        let lbl_protocol = create_ctrl(0, "STATIC", "Protocol:", SS_RIGHT | SS_CENTERIMAGE, 0);
+        let combo_protocol = create_ctrl(
+            0,
+            "COMBOBOX",
+            "",
+            WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+            ID_COMBO_PROTOCOL,
+        );
+        for item_text in ["HTTPS", "HTTP"] {
+            let item = to_wide(item_text);
+            SendMessageW(combo_protocol, CB_ADDSTRING, 0, item.as_ptr() as LPARAM);
+        }
+        SendMessageW(
+            combo_protocol,
+            CB_SETCURSEL,
+            if config.enable_https { 0 } else { 1 } as WPARAM,
+            0,
+        );
+        let btn_ca_qr = create_ctrl(
+            0,
+            "BUTTON",
+            "CA Cert",
+            WS_TABSTOP | BS_PUSHBUTTON,
+            ID_BTN_CA_QR,
+        );
+        EnableWindow(btn_ca_qr, 0);
+
         let lbl_log_level = create_ctrl(0, "STATIC", "Log Level:", SS_RIGHT | SS_CENTERIMAGE, 0);
         let combo_log_level = create_ctrl(
             0,
@@ -1466,6 +1581,9 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
             edit_bind_addr,
             lbl_port,
             edit_port,
+            lbl_protocol,
+            combo_protocol,
+            btn_ca_qr,
             lbl_log_level,
             combo_log_level,
             check_auto_start,
@@ -1485,6 +1603,8 @@ pub fn run(config: &Config, log_receiver: mpsc::Receiver<String>) {
             is_running: false,
             status_color: RGB(115, 115, 125),
             current_url: String::new(),
+            ca_cert_url: String::new(),
+            showing_ca_qr: false,
             qr_data: None,
             log_enabled: log_enabled.clone(),
             log_queue: log_queue.clone(),
