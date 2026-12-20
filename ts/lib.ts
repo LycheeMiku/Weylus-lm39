@@ -65,6 +65,7 @@ class Settings {
     stroke_preview: HTMLInputElement;
     preview_rate_select: HTMLSelectElement;
     eco_mode: HTMLInputElement;
+    show_shortcut_bar: HTMLInputElement;
     pressure_curve_preset: HTMLSelectElement;
     pressure_sensitivity: HTMLInputElement;
     gamma_out: HTMLOutputElement;
@@ -94,6 +95,8 @@ class Settings {
     previewRateSetting: string = "24";
     previewRateHz: number = 24;
     ecoMode: boolean = false;
+    shortcutBarEnabled: boolean = true;
+    shortcutBarCollapsed: boolean = false;
     minPressure: number = 0;
     gamma: number = 1.0;
     rotationSensitivity: number = 0.35;
@@ -114,6 +117,7 @@ class Settings {
         this.stroke_preview = document.getElementById("stroke_preview") as HTMLInputElement;
         this.preview_rate_select = document.getElementById("preview_rate") as HTMLSelectElement;
         this.eco_mode = document.getElementById("eco_mode") as HTMLInputElement;
+        this.show_shortcut_bar = document.getElementById("show_shortcut_bar") as HTMLInputElement;
         this.pressure_curve_preset = document.getElementById("pressure_curve_preset") as HTMLSelectElement;
         this.pressure_sensitivity = document.getElementById("pressure_sensitivity") as HTMLInputElement;
         this.gamma_out = document.getElementById("gamma_out") as HTMLOutputElement;
@@ -288,6 +292,18 @@ class Settings {
                 }
             };
         }
+        if (this.show_shortcut_bar) {
+            this.show_shortcut_bar.onchange = () => {
+                this.refreshCache();
+                this.save_settings();
+            };
+        }
+        let btn_open_sc_modal = document.getElementById("btn_open_shortcut_modal");
+        if (btn_open_sc_modal) {
+            btn_open_sc_modal.onclick = () => {
+                if (shortcutManager) shortcutManager.openModal();
+            };
+        }
         this.pressure_sensitivity.onchange = save_local;
         this.min_pressure.onchange = save_local;
 
@@ -323,6 +339,7 @@ class Settings {
             ? this.monitorRefreshHz
             : (Number(this.previewRateSetting) || 24);
         this.ecoMode = this.eco_mode ? this.eco_mode.checked : false;
+        this.shortcutBarEnabled = this.show_shortcut_bar ? this.show_shortcut_bar.checked : true;
 
         this.updateAutoRateOptionLabel(this.hover_rate_select);
         this.updateAutoRateOptionLabel(this.preview_rate_select);
@@ -362,6 +379,9 @@ class Settings {
 
         if (hudOverlay) {
             hudOverlay.syncVisibility();
+        }
+        if (shortcutManager) {
+            shortcutManager.syncDockState();
         }
     }
 
@@ -459,6 +479,8 @@ class Settings {
             stroke_preview: this.stroke_preview.checked,
             preview_rate: this.preview_rate_select ? this.preview_rate_select.value : "24",
             eco_mode: this.eco_mode ? this.eco_mode.checked : false,
+            shortcut_bar_enabled: this.show_shortcut_bar ? this.show_shortcut_bar.checked : true,
+            shortcut_bar_collapsed: this.shortcutBarCollapsed,
             sidebar_visible: this.visible,
             pressure_curve_preset: this.pressure_curve_preset.value,
             pressure_sensitivity: this.pressure_sensitivity.value,
@@ -517,6 +539,12 @@ class Settings {
                 this.preview_rate_select.value = data.preview_rate !== undefined ? String(data.preview_rate) : "24";
             }
             if (data.eco_mode !== undefined && this.eco_mode) this.eco_mode.checked = data.eco_mode;
+            if (data.shortcut_bar_enabled !== undefined && this.show_shortcut_bar) {
+                this.show_shortcut_bar.checked = !!data.shortcut_bar_enabled;
+            }
+            if (data.shortcut_bar_collapsed !== undefined) {
+                this.shortcutBarCollapsed = !!data.shortcut_bar_collapsed;
+            }
             if (data.sidebar_visible !== undefined) {
                 this.setSidebarVisible(!!data.sidebar_visible, false);
             }
@@ -544,11 +572,14 @@ interface StrokePoint {
     y: number;
     pressure: number;
     time: number;
+    eraser: boolean;
 }
 
 const STROKE_COLORS: string[] = [];
+const ERASER_STROKE_COLORS: string[] = [];
 for (let i = 0; i <= 16; i++) {
     STROKE_COLORS.push(`rgba(59, 130, 246, ${i / 16})`);
+    ERASER_STROKE_COLORS.push(`rgba(239, 68, 68, ${i / 16})`);
 }
 
 const PCT_STRINGS: string[] = [];
@@ -766,7 +797,7 @@ class TabletEngine {
         this.requestRenderImmediate();
     }
 
-    addPoint(pointerId: number, cssX: number, cssY: number, pressure: number, timeMs: number) {
+    addPoint(pointerId: number, cssX: number, cssY: number, pressure: number, timeMs: number, isEraser: boolean = false) {
         if (!settings || !settings.isStrokePreviewActive()) return;
         let stroke = this.currentStrokes.get(pointerId);
         if (!stroke) {
@@ -786,8 +817,9 @@ class TabletEngine {
             pt.y = cssY;
             pt.pressure = pressure;
             pt.time = timeMs;
+            pt.eraser = isEraser;
         } else {
-            pt = { x: cssX, y: cssY, pressure, time: timeMs };
+            pt = { x: cssX, y: cssY, pressure, time: timeMs, eraser: isEraser };
         }
         stroke.push(pt);
         this.requestRender();
@@ -847,13 +879,14 @@ class TabletEngine {
             let alphaIdx = Math.max(1, Math.min(16, Math.round(alpha * 16)));
             let avgPressure = (p0.pressure + p1.pressure) * 0.5;
             let widthIdx = Math.round(Math.max(1.5, avgPressure * 8) * 2);
-            let key = (alphaIdx << 8) | widthIdx;
+            let eraserBit = (p0.eraser || p1.eraser) ? 1 : 0;
+            let key = (eraserBit << 16) | (alphaIdx << 8) | widthIdx;
 
             if (key !== activeKey) {
                 if (pathOpen) {
                     ctx.stroke();
                 }
-                ctx.strokeStyle = STROKE_COLORS[alphaIdx];
+                ctx.strokeStyle = eraserBit ? ERASER_STROKE_COLORS[alphaIdx] : STROKE_COLORS[alphaIdx];
                 ctx.lineWidth = widthIdx * 0.5;
                 ctx.beginPath();
                 ctx.moveTo(p0.x, p0.y);
@@ -1287,6 +1320,8 @@ class PointerHandler {
     hoverFlushTimer: any = null;
     onHoverFlush: () => void;
     isDrawingUi: boolean = false;
+    activeContactPointerId: number | null = null;
+    softEraser: boolean = false;
     lastContactSentTs: number = 0;
     lastSentType: number = -1;
     lastSentButtons: number = -1;
@@ -1325,6 +1360,23 @@ class PointerHandler {
 
         this.canvas.ontouchmove = (e) => e.preventDefault();
         this.canvas.oncontextmenu = (e) => e.preventDefault();
+
+        // Guard against stuck body.drawing if pointerup/cancel fires outside #tablet_canvas
+        const clearDrawingIfStuck = (e: Event) => {
+            if (!this.isDrawingUi) return;
+            if (e instanceof PointerEvent) {
+                if (this.activeContactPointerId === null || e.pointerId === this.activeContactPointerId) {
+                    this.activeContactPointerId = null;
+                    this.setDrawingUi(false);
+                }
+            } else {
+                this.activeContactPointerId = null;
+                this.setDrawingUi(false);
+            }
+        };
+        window.addEventListener("pointerup", clearDrawingIfStuck, { passive: true });
+        window.addEventListener("pointercancel", clearDrawingIfStuck, { passive: true });
+        window.addEventListener("blur", clearDrawingIfStuck);
     }
 
     rebuildTxViews(maxEvents: number) {
@@ -1352,6 +1404,28 @@ class PointerHandler {
         }
     }
 
+    setSoftEraser(active: boolean) {
+        if (this.softEraser === active) return;
+        this.softEraser = active;
+        this.lastSentButtons = -1;
+        let btn = document.getElementById("btn_soft_eraser");
+        if (btn) {
+            btn.classList.toggle("active", active);
+            btn.setAttribute("aria-pressed", active ? "true" : "false");
+        }
+        if (this.hud && !this.hud.disconnected) {
+            if (active) {
+                this.hud.applyStateBadge("eraser");
+            } else if (!this.isDrawingUi) {
+                this.hud.applyStateBadge("idle");
+            }
+        }
+    }
+
+    toggleSoftEraser() {
+        this.setSoftEraser(!this.softEraser);
+    }
+
     clearPendingHover() {
         this.pendingHoverEvent = null;
         if (this.hoverFlushTimer !== null) {
@@ -1372,10 +1446,20 @@ class PointerHandler {
             isMove &&
             (event.buttons & 0x3F) === 0 &&
             event.pressure === 0 &&
-            this.lastSentButtons === 0;
+            (this.lastSentButtons & ~32) === 0;
 
         // Configurable hover rate limiting with trailing-edge flush (default 0 = Native Full refresh rate)
         if (isPureHoverMove) {
+            if (this.isDrawingUi) {
+                this.activeContactPointerId = null;
+                this.setDrawingUi(false);
+            }
+            // Suppress hover frames while an Office KeyTip sequence (e.g. Alt -> D -> L) is running
+            // so Windows Ink pointer messages cannot dismiss the Ribbon KeyTips mid-sequence.
+            if (shortcutManager && shortcutManager.seqRunning) {
+                this.clearPendingHover();
+                return;
+            }
             let hoverInterval = settings.hoverIntervalMs;
             if (hoverInterval > 0) {
                 let elapsed = nowMs - this.lastHoverSentMs;
@@ -1455,14 +1539,25 @@ class PointerHandler {
             let evButtons = ev.buttons || (pressure > 0 ? event.buttons : 0);
             let evPointerType = ev.pointerType || event.pointerType || "pen";
             let isContact = (evButtons & 1) !== 0 || evTypeByte === PointerEventCode.DOWN || pressure > 0;
+            let isSoftEraser = this.softEraser && evPointerType === "pen";
+            if (isSoftEraser) {
+                evButtons |= 32;
+            }
+            let isEraserActive = (evButtons & 32) !== 0;
 
             if (i === count - 1) {
-                this.setDrawingUi(isContact && !isLeave && evTypeByte !== PointerEventCode.UP);
+                let drawingNow = isContact && !isLeave && evTypeByte !== PointerEventCode.UP;
+                if (drawingNow) {
+                    this.activeContactPointerId = ev.pointerId;
+                } else if (this.activeContactPointerId === ev.pointerId || evTypeByte === PointerEventCode.UP || isLeave) {
+                    this.activeContactPointerId = null;
+                }
+                this.setDrawingUi(drawingNow);
             }
 
             if (hudActive && i === count - 1) {
                 let state = "hover";
-                if (evButtons & 32) state = "eraser";
+                if (isEraserActive) state = "eraser";
                 else if (evButtons & 2) state = "barrel";
                 else if (isContact) state = "contact";
                 else if (isLeave) state = "idle";
@@ -1471,7 +1566,7 @@ class PointerHandler {
 
             if (previewActive) {
                 if (evTypeByte === PointerEventCode.DOWN || (isMove && isContact)) {
-                    tabletEngine.addPoint(ev.pointerId, cssX, cssY, pressure, nowMs);
+                    tabletEngine.addPoint(ev.pointerId, cssX, cssY, pressure, nowMs, isEraserActive);
                 } else if (evTypeByte === PointerEventCode.UP || isLeave) {
                     tabletEngine.endStroke(ev.pointerId);
                 }
@@ -1536,7 +1631,7 @@ class PointerHandler {
 
             // Deduplicate identical / sub-noise hover or static move events
             if (isMove && evTypeByte === this.lastSentType && buttonsByte === this.lastSentButtons) {
-                if (buttonsByte === 0 && qp === 0) {
+                if ((buttonsByte & ~32) === 0 && qp === 0) {
                     if (Math.abs(qx - this.lastSentQx) <= 1 &&
                         Math.abs(qy - this.lastSentQy) <= 1 &&
                         tx === this.lastSentTx &&
@@ -1562,6 +1657,9 @@ class PointerHandler {
             if (btn === 2) btn = 1;
             else if (btn === 1) btn = 2;
             let buttonBit = btn < 0 ? 0 : 1 << btn;
+            if (isSoftEraser && isContact) {
+                buttonBit |= 32;
+            }
 
             let offset = written * BINARY_EVENT_BYTES;
             view.setUint8(offset + 0, evTypeByte);
@@ -1692,10 +1790,946 @@ class ScreenWakeLock {
     }
 }
 
+type ShortcutModifier = "ControlLeft" | "ShiftLeft" | "AltLeft" | "MetaLeft";
+
+interface ShortcutKeyStep {
+    code: string;
+    key: string;
+}
+
+type ShortcutAction =
+    | { kind: "chord"; modifiers: ShortcutModifier[]; code: string; key: string }
+    | { kind: "sequence"; steps: ShortcutKeyStep[]; delayMs?: number }
+    | { kind: "wheel"; dy: number; ctrl?: boolean };
+
+interface ShortcutItem {
+    id: string;
+    label: string;
+    icon?: string;
+    action: ShortcutAction;
+}
+
+interface ShortcutKeyOption {
+    code: string;
+    key: string;
+    label: string;
+}
+
+const SHORTCUTS_STORAGE_KEY = "weylus_shortcuts_v3";
+const PREV_SHORTCUTS_STORAGE_KEY = "weylus_shortcuts_v2";
+const LEGACY_SHORTCUTS_STORAGE_KEY = "weylus_shortcuts_v1";
+
+const LEGACY_LABEL_TRANSLATIONS: { [key: string]: string } = {
+    "\u64a4\u9500": "Undo",
+    "\u91cd\u505a": "Redo",
+    "\u653e\u5927": "Zoom+",
+    "\u7f29\u5c0f": "Zoom-",
+    "\u5957\u7d22": "Lasso",
+    "\u590d\u5236": "Copy",
+    "\u7c98\u8d34": "Paste",
+    "\u526a\u5207": "Cut",
+    "\u5220\u9664": "Del",
+    "\u4e0a\u9875": "PgUp",
+    "\u4e0b\u9875": "PgDn",
+    "\u653e\u6620": "Slide",
+    "\u753b\u7b14": "Pen",
+    "\u6fc0\u5149": "Laser",
+    "\u5168\u9009": "All",
+    "\u4fdd\u5b58": "Save",
+    "\u56de\u8f66": "Enter",
+    "\u516c\u5f0f": "Eq",
+    "\u7b141": "Pen 1",
+    "\u7b142": "Pen 2",
+    "\u7b143": "Pen 3",
+    "\u6587\u672c": "Type",
+    "\u622a\u56fe": "Snip",
+    "\u65b0\u9875": "NewPg",
+    "PPT\u7b14": "PPTPen",
+};
+
+const SHORTCUT_KEY_OPTIONS: ShortcutKeyOption[] = [
+    { code: "KeyA", key: "a", label: "A" },
+    { code: "KeyB", key: "b", label: "B" },
+    { code: "KeyC", key: "c", label: "C" },
+    { code: "KeyD", key: "d", label: "D" },
+    { code: "KeyE", key: "e", label: "E" },
+    { code: "KeyF", key: "f", label: "F" },
+    { code: "KeyG", key: "g", label: "G" },
+    { code: "KeyH", key: "h", label: "H" },
+    { code: "KeyI", key: "i", label: "I" },
+    { code: "KeyJ", key: "j", label: "J" },
+    { code: "KeyK", key: "k", label: "K" },
+    { code: "KeyL", key: "l", label: "L" },
+    { code: "KeyM", key: "m", label: "M" },
+    { code: "KeyN", key: "n", label: "N" },
+    { code: "KeyO", key: "o", label: "O" },
+    { code: "KeyP", key: "p", label: "P" },
+    { code: "KeyQ", key: "q", label: "Q" },
+    { code: "KeyR", key: "r", label: "R" },
+    { code: "KeyS", key: "s", label: "S" },
+    { code: "KeyT", key: "t", label: "T" },
+    { code: "KeyU", key: "u", label: "U" },
+    { code: "KeyV", key: "v", label: "V" },
+    { code: "KeyW", key: "w", label: "W" },
+    { code: "KeyX", key: "x", label: "X" },
+    { code: "KeyY", key: "y", label: "Y" },
+    { code: "KeyZ", key: "z", label: "Z" },
+    { code: "Digit1", key: "1", label: "1" },
+    { code: "Digit2", key: "2", label: "2" },
+    { code: "Digit3", key: "3", label: "3" },
+    { code: "Digit4", key: "4", label: "4" },
+    { code: "Digit5", key: "5", label: "5" },
+    { code: "Digit6", key: "6", label: "6" },
+    { code: "Digit7", key: "7", label: "7" },
+    { code: "Digit8", key: "8", label: "8" },
+    { code: "Digit9", key: "9", label: "9" },
+    { code: "Digit0", key: "0", label: "0" },
+    { code: "Equal", key: "=", label: "= / +" },
+    { code: "Minus", key: "-", label: "- / _" },
+    { code: "BracketLeft", key: "[", label: "[" },
+    { code: "BracketRight", key: "]", label: "]" },
+    { code: "Escape", key: "Escape", label: "Esc" },
+    { code: "Enter", key: "Enter", label: "Enter" },
+    { code: "Delete", key: "Delete", label: "Delete" },
+    { code: "Backspace", key: "Backspace", label: "Backspace" },
+    { code: "Tab", key: "Tab", label: "Tab" },
+    { code: "Space", key: " ", label: "Space" },
+    { code: "PageUp", key: "PageUp", label: "PageUp" },
+    { code: "PageDown", key: "PageDown", label: "PageDown" },
+    { code: "Home", key: "Home", label: "Home" },
+    { code: "End", key: "End", label: "End" },
+    { code: "ArrowUp", key: "ArrowUp", label: "↑ Up" },
+    { code: "ArrowDown", key: "ArrowDown", label: "↓ Down" },
+    { code: "ArrowLeft", key: "ArrowLeft", label: "← Left" },
+    { code: "ArrowRight", key: "ArrowRight", label: "→ Right" },
+    { code: "F1", key: "F1", label: "F1" },
+    { code: "F2", key: "F2", label: "F2" },
+    { code: "F3", key: "F3", label: "F3" },
+    { code: "F4", key: "F4", label: "F4" },
+    { code: "F5", key: "F5", label: "F5" },
+    { code: "F6", key: "F6", label: "F6" },
+    { code: "F7", key: "F7", label: "F7" },
+    { code: "F8", key: "F8", label: "F8" },
+    { code: "F9", key: "F9", label: "F9" },
+    { code: "F10", key: "F10", label: "F10" },
+    { code: "F11", key: "F11", label: "F11" },
+    { code: "F12", key: "F12", label: "F12" },
+    { code: "AltLeft", key: "Alt", label: "Alt" },
+    { code: "ControlLeft", key: "Control", label: "Ctrl" },
+    { code: "ShiftLeft", key: "Shift", label: "Shift" },
+    { code: "MetaLeft", key: "Meta", label: "Win" },
+];
+
+const SHORTCUT_KEY_MAP: Map<string, ShortcutKeyOption> = new Map();
+for (let i = 0; i < SHORTCUT_KEY_OPTIONS.length; i++) {
+    SHORTCUT_KEY_MAP.set(SHORTCUT_KEY_OPTIONS[i].code, SHORTCUT_KEY_OPTIONS[i]);
+}
+
+function keyLocationForCode(code: string): number {
+    if (code === "ControlLeft" || code === "ShiftLeft" || code === "AltLeft" || code === "MetaLeft") return 1;
+    if (code === "ControlRight" || code === "ShiftRight" || code === "AltRight" || code === "MetaRight") return 2;
+    return 0;
+}
+
+function modifierKeyName(mod: ShortcutModifier): string {
+    if (mod === "ControlLeft") return "Control";
+    if (mod === "ShiftLeft") return "Shift";
+    if (mod === "AltLeft") return "Alt";
+    return "Meta";
+}
+
+function modifierDisplayName(mod: ShortcutModifier): string {
+    if (mod === "ControlLeft") return "Ctrl";
+    if (mod === "ShiftLeft") return "Shift";
+    if (mod === "AltLeft") return "Alt";
+    return "Win";
+}
+
+function codeDisplayName(code: string): string {
+    let opt = SHORTCUT_KEY_MAP.get(code);
+    return opt ? opt.label : code;
+}
+
+function formatShortcutAction(action: ShortcutAction): string {
+    if (action.kind === "chord") {
+        let parts = action.modifiers.map(modifierDisplayName);
+        parts.push(codeDisplayName(action.code));
+        return parts.join("+");
+    }
+    if (action.kind === "sequence") {
+        return action.steps.map((s) => codeDisplayName(s.code)).join(" → ");
+    }
+    if (action.ctrl) {
+        return action.dy > 0 ? "Ctrl+Wheel\u2191" : "Ctrl+Wheel\u2193";
+    }
+    return action.dy > 0 ? "Wheel\u2191" : "Wheel\u2193";
+}
+
+function getShortcutIconSvg(icon?: string): string {
+    switch (icon) {
+        case "undo":
+            return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"></path><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path></svg>`;
+        case "redo":
+            return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 7v6h-6"></path><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"></path></svg>`;
+        case "zoom_in":
+            return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="11" y1="8" x2="11" y2="14"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>`;
+        case "zoom_out":
+            return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line><line x1="8" y1="11" x2="14" y2="11"></line></svg>`;
+        case "lasso":
+            return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 2.5" aria-hidden="true"><ellipse cx="12" cy="10" rx="8" ry="6"></ellipse><path d="M12 16c0 3 2 5 5 5" stroke-dasharray="none"></path></svg>`;
+        case "copy":
+            return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+        case "paste":
+            return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"></rect><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path></svg>`;
+        case "cut":
+            return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><line x1="20" y1="4" x2="8.12" y2="15.88"></line><line x1="14.47" y1="14.48" x2="20" y2="20"></line><line x1="8.12" y1="8.12" x2="12" y2="12"></line></svg>`;
+        case "delete":
+            return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>`;
+        case "page_up":
+            return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"></polyline></svg>`;
+        case "page_down":
+            return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>`;
+        case "pen":
+            return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path></svg>`;
+        case "play":
+            return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`;
+        case "save":
+            return `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>`;
+        case "formula":
+            return `<span class="shortcut-key-glyph">∑</span>`;
+        case "text":
+            return `<span class="shortcut-key-glyph">T</span>`;
+        default:
+            return "";
+    }
+}
+
+const SHORTCUT_PRESETS: { [key: string]: ShortcutItem[] } = {
+    minimal: [
+        { id: "min_undo", label: "Undo", icon: "undo", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyZ", key: "z" } },
+        { id: "min_redo", label: "Redo", icon: "redo", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyY", key: "y" } },
+    ],
+    onenote: [
+        { id: "on_undo", label: "Undo", icon: "undo", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyZ", key: "z" } },
+        { id: "on_redo", label: "Redo", icon: "redo", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyY", key: "y" } },
+        { id: "on_zoom_in", label: "Zoom+", icon: "zoom_in", action: { kind: "wheel", dy: 120, ctrl: true } },
+        { id: "on_zoom_out", label: "Zoom-", icon: "zoom_out", action: { kind: "wheel", dy: -120, ctrl: true } },
+        { id: "on_lasso", label: "Lasso", icon: "lasso", action: { kind: "sequence", steps: [{ code: "AltLeft", key: "Alt" }, { code: "KeyD", key: "d" }, { code: "KeyL", key: "l" }], delayMs: 130 } },
+        { id: "on_copy", label: "Copy", icon: "copy", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyC", key: "c" } },
+        { id: "on_paste", label: "Paste", icon: "paste", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyV", key: "v" } },
+        { id: "on_del", label: "Del", icon: "delete", action: { kind: "chord", modifiers: [], code: "Delete", key: "Delete" } },
+        { id: "on_pgup", label: "PgUp", icon: "page_up", action: { kind: "chord", modifiers: [], code: "PageUp", key: "PageUp" } },
+        { id: "on_pgdn", label: "PgDn", icon: "page_down", action: { kind: "chord", modifiers: [], code: "PageDown", key: "PageDown" } },
+    ],
+    office: [
+        { id: "of_undo", label: "Undo", icon: "undo", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyZ", key: "z" } },
+        { id: "of_redo", label: "Redo", icon: "redo", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyY", key: "y" } },
+        { id: "of_zoom_in", label: "Zoom+", icon: "zoom_in", action: { kind: "wheel", dy: 120, ctrl: true } },
+        { id: "of_zoom_out", label: "Zoom-", icon: "zoom_out", action: { kind: "wheel", dy: -120, ctrl: true } },
+        { id: "of_pgup", label: "PgUp", icon: "page_up", action: { kind: "chord", modifiers: [], code: "PageUp", key: "PageUp" } },
+        { id: "of_pgdn", label: "PgDn", icon: "page_down", action: { kind: "chord", modifiers: [], code: "PageDown", key: "PageDown" } },
+        { id: "of_f5", label: "Slide", icon: "play", action: { kind: "chord", modifiers: [], code: "F5", key: "F5" } },
+        { id: "of_pen", label: "Pen", icon: "pen", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyP", key: "p" } },
+        { id: "of_laser", label: "Laser", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyL", key: "l" } },
+        { id: "of_esc", label: "Esc", action: { kind: "chord", modifiers: [], code: "Escape", key: "Escape" } },
+    ],
+    general: [
+        { id: "gn_undo", label: "Undo", icon: "undo", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyZ", key: "z" } },
+        { id: "gn_redo", label: "Redo", icon: "redo", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyY", key: "y" } },
+        { id: "gn_cut", label: "Cut", icon: "cut", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyX", key: "x" } },
+        { id: "gn_copy", label: "Copy", icon: "copy", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyC", key: "c" } },
+        { id: "gn_paste", label: "Paste", icon: "paste", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyV", key: "v" } },
+        { id: "gn_all", label: "All", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyA", key: "a" } },
+        { id: "gn_save", label: "Save", icon: "save", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyS", key: "s" } },
+        { id: "gn_del", label: "Del", icon: "delete", action: { kind: "chord", modifiers: [], code: "Delete", key: "Delete" } },
+        { id: "gn_enter", label: "Enter", action: { kind: "chord", modifiers: [], code: "Enter", key: "Enter" } },
+        { id: "gn_esc", label: "Esc", action: { kind: "chord", modifiers: [], code: "Escape", key: "Escape" } },
+    ],
+};
+
+const QUICK_ADD_OFFICE_ITEMS: ShortcutItem[] = [
+    { id: "qa_formula", label: "Eq", icon: "formula", action: { kind: "chord", modifiers: ["AltLeft"], code: "Equal", key: "=" } },
+    { id: "qa_qat1", label: "Pen 1", icon: "pen", action: { kind: "chord", modifiers: ["AltLeft"], code: "Digit1", key: "1" } },
+    { id: "qa_qat2", label: "Pen 2", icon: "pen", action: { kind: "chord", modifiers: ["AltLeft"], code: "Digit2", key: "2" } },
+    { id: "qa_qat3", label: "Pen 3", icon: "pen", action: { kind: "chord", modifiers: ["AltLeft"], code: "Digit3", key: "3" } },
+    { id: "qa_type", label: "Type", icon: "text", action: { kind: "sequence", steps: [{ code: "AltLeft", key: "Alt" }, { code: "KeyD", key: "d" }, { code: "KeyT", key: "t" }], delayMs: 130 } },
+    { id: "qa_lasso", label: "Lasso", icon: "lasso", action: { kind: "sequence", steps: [{ code: "AltLeft", key: "Alt" }, { code: "KeyD", key: "d" }, { code: "KeyL", key: "l" }], delayMs: 130 } },
+    { id: "qa_snip", label: "Snip", action: { kind: "chord", modifiers: ["MetaLeft", "ShiftLeft"], code: "KeyS", key: "s" } },
+    { id: "qa_save", label: "Save", icon: "save", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyS", key: "s" } },
+    { id: "qa_all", label: "All", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyA", key: "a" } },
+    { id: "qa_cut", label: "Cut", icon: "cut", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyX", key: "x" } },
+    { id: "qa_new_page", label: "NewPg", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyN", key: "n" } },
+    { id: "qa_ppt_pen", label: "PPTPen", icon: "pen", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyP", key: "p" } },
+    { id: "qa_ppt_laser", label: "Laser", action: { kind: "chord", modifiers: ["ControlLeft"], code: "KeyL", key: "l" } },
+    { id: "qa_esc", label: "Esc", action: { kind: "chord", modifiers: [], code: "Escape", key: "Escape" } },
+];
+
+function cloneShortcutItems(items: ShortcutItem[]): ShortcutItem[] {
+    return JSON.parse(JSON.stringify(items));
+}
+
+class ShortcutManager {
+    webSocket: WebSocket;
+    dockEl: HTMLElement | null;
+    listEl: HTMLElement | null;
+    collapseBtn: HTMLElement | null;
+    eraserBtn: HTMLElement | null;
+    editBtn: HTMLElement | null;
+    modalEl: HTMLElement | null;
+    editorListEl: HTMLElement | null;
+    quickChipsEl: HTMLElement | null;
+    formTitleEl: HTMLElement | null;
+    labelInput: HTMLInputElement | null;
+    typeSelect: HTMLSelectElement | null;
+    chordFieldsEl: HTMLElement | null;
+    seqFieldsEl: HTMLElement | null;
+    wheelFieldsEl: HTMLElement | null;
+    modCtrl: HTMLInputElement | null;
+    modShift: HTMLInputElement | null;
+    modAlt: HTMLInputElement | null;
+    modMeta: HTMLInputElement | null;
+    keySelect: HTMLSelectElement | null;
+    seqSelects: (HTMLSelectElement | null)[] = [];
+    wheelSelect: HTMLSelectElement | null;
+    saveBtn: HTMLButtonElement | null;
+    cancelBtn: HTMLButtonElement | null;
+
+    items: ShortcutItem[] = [];
+    editingIndex: number = -1;
+    seqRunning: boolean = false;
+    seqTimers: any[] = [];
+
+    constructor(webSocket: WebSocket) {
+        this.webSocket = webSocket;
+        this.dockEl = document.getElementById("shortcut_dock");
+        this.listEl = document.getElementById("shortcut_list");
+        this.collapseBtn = document.getElementById("btn_shortcut_collapse");
+        this.eraserBtn = document.getElementById("btn_soft_eraser");
+        this.editBtn = document.getElementById("btn_shortcut_edit");
+        this.modalEl = document.getElementById("shortcut_modal");
+        this.editorListEl = document.getElementById("shortcut_editor_list");
+        this.quickChipsEl = document.getElementById("shortcut_quick_chips");
+        this.formTitleEl = document.getElementById("sc_form_title");
+        this.labelInput = document.getElementById("sc_label") as HTMLInputElement;
+        this.typeSelect = document.getElementById("sc_type") as HTMLSelectElement;
+        this.chordFieldsEl = document.getElementById("sc_chord_fields");
+        this.seqFieldsEl = document.getElementById("sc_seq_fields");
+        this.wheelFieldsEl = document.getElementById("sc_wheel_fields");
+        this.modCtrl = document.getElementById("sc_mod_ctrl") as HTMLInputElement;
+        this.modShift = document.getElementById("sc_mod_shift") as HTMLInputElement;
+        this.modAlt = document.getElementById("sc_mod_alt") as HTMLInputElement;
+        this.modMeta = document.getElementById("sc_mod_meta") as HTMLInputElement;
+        this.keySelect = document.getElementById("sc_key_code") as HTMLSelectElement;
+        this.seqSelects = [
+            document.getElementById("sc_seq_1") as HTMLSelectElement,
+            document.getElementById("sc_seq_2") as HTMLSelectElement,
+            document.getElementById("sc_seq_3") as HTMLSelectElement,
+            document.getElementById("sc_seq_4") as HTMLSelectElement,
+        ];
+        this.wheelSelect = document.getElementById("sc_wheel_action") as HTMLSelectElement;
+        this.saveBtn = document.getElementById("btn_sc_save") as HTMLButtonElement;
+        this.cancelBtn = document.getElementById("btn_sc_cancel") as HTMLButtonElement;
+
+        this.populateKeySelects();
+        this.items = this.loadItems();
+        this.bindEvents();
+        this.renderDock();
+        this.renderQuickChips();
+        this.syncDockState();
+    }
+
+    populateKeySelects() {
+        const fill = (sel: HTMLSelectElement | null, includeNone: boolean, defaultCode?: string) => {
+            if (!sel) return;
+            sel.innerHTML = "";
+            if (includeNone) {
+                let noneOpt = document.createElement("option");
+                noneOpt.value = "";
+                noneOpt.textContent = "(None)";
+                sel.appendChild(noneOpt);
+            }
+            for (let i = 0; i < SHORTCUT_KEY_OPTIONS.length; i++) {
+                let opt = SHORTCUT_KEY_OPTIONS[i];
+                let el = document.createElement("option");
+                el.value = opt.code;
+                el.textContent = opt.label;
+                sel.appendChild(el);
+            }
+            if (defaultCode) {
+                sel.value = defaultCode;
+            }
+        };
+        fill(this.keySelect, false, "KeyZ");
+        fill(this.seqSelects[0], false, "AltLeft");
+        fill(this.seqSelects[1], false, "KeyD");
+        fill(this.seqSelects[2], true, "KeyL");
+        fill(this.seqSelects[3], true, "");
+    }
+
+    bindFastTap(el: HTMLElement | null, handler: () => void, allowScroll: boolean) {
+        if (!el) return;
+        let trackedId: number | null = null;
+        let startX = 0;
+        let startY = 0;
+
+        el.addEventListener("pointerdown", (e: PointerEvent) => {
+            if (e.pointerType === "mouse" && e.button !== 0) return;
+            e.stopPropagation();
+            const listScrolls = allowScroll && this.listEl && (this.listEl.scrollHeight > this.listEl.clientHeight + 2);
+            if (!listScrolls) {
+                e.preventDefault();
+                trackedId = null;
+                handler();
+            } else {
+                trackedId = e.pointerId;
+                startX = e.clientX;
+                startY = e.clientY;
+            }
+        });
+
+        if (allowScroll) {
+            el.addEventListener("pointerup", (e: PointerEvent) => {
+                if (trackedId === null || e.pointerId !== trackedId) return;
+                trackedId = null;
+                e.stopPropagation();
+                if (Math.hypot(e.clientX - startX, e.clientY - startY) < 16) {
+                    handler();
+                }
+            });
+            el.addEventListener("pointercancel", (e: PointerEvent) => {
+                if (e.pointerId === trackedId) trackedId = null;
+            });
+        }
+
+        // Keyboard accessibility without double-firing on pointer taps
+        el.addEventListener("keydown", (e: KeyboardEvent) => {
+            if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                handler();
+            }
+        });
+    }
+
+    bindEvents() {
+        // Prevent dock touches/clicks from leaking to canvas
+        if (this.dockEl) {
+            this.dockEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+            this.dockEl.addEventListener("pointermove", (e) => e.stopPropagation());
+            this.dockEl.addEventListener("contextmenu", (e) => e.preventDefault());
+        }
+
+        this.bindFastTap(this.collapseBtn, () => {
+            if (settings) {
+                settings.shortcutBarCollapsed = !settings.shortcutBarCollapsed;
+                settings.save_settings();
+            }
+            this.syncDockState();
+        }, false);
+
+        this.bindFastTap(this.eraserBtn, () => {
+            if (pointerHandler) {
+                pointerHandler.toggleSoftEraser();
+            }
+        }, false);
+
+        this.bindFastTap(this.editBtn, () => this.openModal(), false);
+
+        let btnClose = document.getElementById("btn_close_shortcut_modal");
+        if (btnClose) {
+            btnClose.onclick = () => this.closeModal();
+        }
+
+        if (this.modalEl) {
+            this.modalEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+            this.modalEl.onclick = (e) => {
+                if (e.target === this.modalEl) {
+                    this.closeModal();
+                }
+            };
+        }
+
+        let btnPresetMinimal = document.getElementById("btn_preset_minimal");
+        if (btnPresetMinimal) btnPresetMinimal.onclick = () => this.applyPreset("minimal");
+        let btnPresetOnenote = document.getElementById("btn_preset_onenote");
+        if (btnPresetOnenote) btnPresetOnenote.onclick = () => this.applyPreset("onenote");
+        let btnPresetOffice = document.getElementById("btn_preset_office");
+        if (btnPresetOffice) btnPresetOffice.onclick = () => this.applyPreset("office");
+        let btnPresetGeneral = document.getElementById("btn_preset_general");
+        if (btnPresetGeneral) btnPresetGeneral.onclick = () => this.applyPreset("general");
+
+        if (this.typeSelect) {
+            this.typeSelect.onchange = () => this.syncFormTypeVisibility();
+        }
+
+        if (this.saveBtn) {
+            this.saveBtn.onclick = () => this.saveFormItem();
+        }
+
+        if (this.cancelBtn) {
+            this.cancelBtn.onclick = () => this.resetForm();
+        }
+    }
+
+    syncDockState() {
+        if (!this.dockEl) return;
+        let enabled = settings ? settings.shortcutBarEnabled : true;
+        let collapsed = settings ? settings.shortcutBarCollapsed : false;
+        this.dockEl.classList.toggle("hide", !enabled);
+        this.dockEl.classList.toggle("collapsed", collapsed);
+        if (this.collapseBtn) {
+            this.collapseBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+            this.collapseBtn.title = collapsed ? "Expand Shortcut Bar" : "Collapse Shortcut Bar";
+        }
+    }
+
+    loadItems(): ShortcutItem[] {
+        let raw = localStorage.getItem(SHORTCUTS_STORAGE_KEY);
+        if (raw) {
+            try {
+                let parsed = JSON.parse(raw);
+                if (Array.isArray(parsed) && parsed.length > 0) {
+                    let valid = parsed.filter((it) => it && typeof it.label === "string" && it.action && typeof it.action.kind === "string");
+                    if (valid.length > 0) {
+                        return valid;
+                    }
+                }
+            } catch (_) {}
+        }
+        // Migrate older v2 / v1 entries:
+        // If it matches the unmodified legacy 10-item OneNote default (on_undo..on_pgdn),
+        // switch cleanly to the new minimal default (Undo, Redo alongside pinned Eraser).
+        const oldOneNoteIds = [
+            "on_undo", "on_redo", "on_zoom_in", "on_zoom_out", "on_lasso",
+            "on_copy", "on_paste", "on_del", "on_pgup", "on_pgdn",
+        ];
+        const isLegacyDefault = (arr: any[]): boolean => {
+            if (arr.length !== oldOneNoteIds.length) return false;
+            for (let i = 0; i < oldOneNoteIds.length; i++) {
+                if (!arr[i] || arr[i].id !== oldOneNoteIds[i]) return false;
+            }
+            return true;
+        };
+        const legacyKeys = [PREV_SHORTCUTS_STORAGE_KEY, LEGACY_SHORTCUTS_STORAGE_KEY];
+        for (let k = 0; k < legacyKeys.length; k++) {
+            let legacyRaw = localStorage.getItem(legacyKeys[k]);
+            if (!legacyRaw) continue;
+            try {
+                let parsed = JSON.parse(legacyRaw);
+                if (!Array.isArray(parsed) || parsed.length === 0) continue;
+                if (isLegacyDefault(parsed)) {
+                    let minimal = cloneShortcutItems(SHORTCUT_PRESETS.minimal);
+                    try {
+                        localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(minimal));
+                    } catch (_) {}
+                    return minimal;
+                }
+                let migrated: ShortcutItem[] = [];
+                for (let i = 0; i < parsed.length; i++) {
+                    let it = parsed[i];
+                    if (!it || typeof it.label !== "string" || !it.action || typeof it.action.kind !== "string") continue;
+                    let translated = LEGACY_LABEL_TRANSLATIONS[it.label];
+                    let label = translated !== undefined ? translated : it.label;
+                    let action: ShortcutAction = it.action;
+                    if (action.kind === "sequence" && (!action.delayMs || action.delayMs < 110)) {
+                        action = { kind: "sequence", steps: action.steps, delayMs: 130 };
+                    }
+                    migrated.push({ id: it.id || `sc_${i}`, label, icon: it.icon, action });
+                }
+                if (migrated.length > 0) {
+                    try {
+                        localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(migrated));
+                    } catch (_) {}
+                    return migrated;
+                }
+            } catch (_) {}
+        }
+        return cloneShortcutItems(SHORTCUT_PRESETS.minimal);
+    }
+
+    saveItems() {
+        try {
+            localStorage.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(this.items));
+        } catch (_) {}
+    }
+
+    applyPreset(name: string) {
+        let preset = SHORTCUT_PRESETS[name];
+        if (!preset) return;
+        this.items = cloneShortcutItems(preset);
+        this.saveItems();
+        this.resetForm();
+        this.renderDock();
+        this.renderEditorList();
+    }
+
+    clearSequenceTimers() {
+        for (let i = 0; i < this.seqTimers.length; i++) {
+            clearTimeout(this.seqTimers[i]);
+        }
+        this.seqTimers.length = 0;
+        this.seqRunning = false;
+    }
+
+    sendKey(eventType: "down" | "up", code: string, key: string) {
+        if (!this.webSocket || this.webSocket.readyState !== WebSocket.OPEN) return;
+        this.webSocket.send(JSON.stringify({
+            KeyboardEvent: {
+                event_type: eventType,
+                code,
+                key,
+                location: keyLocationForCode(code),
+                alt: false,
+                ctrl: false,
+                shift: false,
+                meta: false,
+            },
+        }));
+    }
+
+    sendWheel(dy: number) {
+        if (!this.webSocket || this.webSocket.readyState !== WebSocket.OPEN) return;
+        this.webSocket.send(JSON.stringify({
+            WheelEvent: {
+                dx: 0,
+                dy,
+                timestamp: Math.round(performance.now()),
+            },
+        }));
+    }
+
+    execute(item: ShortcutItem, btnEl?: HTMLElement) {
+        if (!this.webSocket || this.webSocket.readyState !== WebSocket.OPEN) return;
+        if (btnEl) {
+            btnEl.classList.add("pressed");
+            setTimeout(() => btnEl.classList.remove("pressed"), 140);
+        }
+
+        let act = item.action;
+        if (act.kind === "chord") {
+            let mods = act.modifiers || [];
+            for (let i = 0; i < mods.length; i++) {
+                this.sendKey("down", mods[i], modifierKeyName(mods[i]));
+            }
+            this.sendKey("down", act.code, act.key);
+            this.sendKey("up", act.code, act.key);
+            for (let i = mods.length - 1; i >= 0; i--) {
+                this.sendKey("up", mods[i], modifierKeyName(mods[i]));
+            }
+        } else if (act.kind === "wheel") {
+            if (act.ctrl) {
+                this.sendKey("down", "ControlLeft", "Control");
+            }
+            this.sendWheel(act.dy);
+            if (act.ctrl) {
+                this.sendKey("up", "ControlLeft", "Control");
+            }
+        } else if (act.kind === "sequence") {
+            if (this.seqRunning || !act.steps || act.steps.length === 0) return;
+            this.seqRunning = true;
+            // Hold each key briefly (30ms) and leave ample gap (default 130ms) between steps
+            // so Office/OneNote reliably renders Ribbon KeyTips & switches tabs before the next key.
+            let holdMs = 30;
+            let stepInterval = Math.max(90, Math.min(350, act.delayMs || 130));
+            let stride = holdMs + stepInterval;
+            for (let i = 0; i < act.steps.length; i++) {
+                let step = act.steps[i];
+                let startAt = i * stride;
+                let tDown = setTimeout(() => {
+                    this.sendKey("down", step.code, step.key);
+                }, startAt);
+                let tUp = setTimeout(() => {
+                    this.sendKey("up", step.code, step.key);
+                }, startAt + holdMs);
+                this.seqTimers.push(tDown, tUp);
+            }
+            let totalMs = (act.steps.length - 1) * stride + holdMs + 30;
+            let tDone = setTimeout(() => {
+                this.seqRunning = false;
+                this.seqTimers.length = 0;
+            }, totalMs);
+            this.seqTimers.push(tDone);
+        }
+    }
+
+    renderDock() {
+        if (!this.listEl) return;
+        this.listEl.innerHTML = "";
+        for (let i = 0; i < this.items.length; i++) {
+            let item = this.items[i];
+            let btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "shortcut-btn";
+            let bindingText = formatShortcutAction(item.action);
+            btn.title = `${item.label} (${bindingText})`;
+            btn.setAttribute("aria-label", `${item.label} ${bindingText}`);
+            let iconHtml = getShortcutIconSvg(item.icon);
+            if (iconHtml) {
+                btn.innerHTML = `${iconHtml}<span class="shortcut-label"></span>`;
+            } else {
+                btn.innerHTML = `<span class="shortcut-label"></span>`;
+            }
+            let lbl = btn.querySelector(".shortcut-label");
+            if (lbl) lbl.textContent = item.label;
+            this.bindFastTap(btn, () => this.execute(item, btn), true);
+            this.listEl.appendChild(btn);
+        }
+    }
+
+    renderQuickChips() {
+        if (!this.quickChipsEl) return;
+        this.quickChipsEl.innerHTML = "";
+        for (let i = 0; i < QUICK_ADD_OFFICE_ITEMS.length; i++) {
+            let tmpl = QUICK_ADD_OFFICE_ITEMS[i];
+            let chip = document.createElement("button");
+            chip.type = "button";
+            chip.className = "quick-chip";
+            chip.textContent = `+ ${tmpl.label} (${formatShortcutAction(tmpl.action)})`;
+            chip.onclick = () => {
+                let copy: ShortcutItem = JSON.parse(JSON.stringify(tmpl));
+                copy.id = `sc_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+                this.items.push(copy);
+                this.saveItems();
+                this.renderDock();
+                this.renderEditorList();
+            };
+            this.quickChipsEl.appendChild(chip);
+        }
+    }
+
+    renderEditorList() {
+        if (!this.editorListEl) return;
+        this.editorListEl.innerHTML = "";
+        if (this.items.length === 0) {
+            let empty = document.createElement("div");
+            empty.style.fontSize = "12px";
+            empty.style.opacity = "0.7";
+            empty.textContent = "No shortcuts configured. Add one below or pick a preset.";
+            this.editorListEl.appendChild(empty);
+            return;
+        }
+        for (let i = 0; i < this.items.length; i++) {
+            let item = this.items[i];
+            let row = document.createElement("div");
+            row.className = "sc-editor-row";
+
+            let lbl = document.createElement("span");
+            lbl.className = "sc-editor-label";
+            lbl.textContent = item.label;
+
+            let bind = document.createElement("span");
+            bind.className = "sc-editor-binding";
+            bind.textContent = formatShortcutAction(item.action);
+
+            let actions = document.createElement("div");
+            actions.className = "sc-row-actions";
+
+            let btnUp = document.createElement("button");
+            btnUp.type = "button";
+            btnUp.className = "sc-mini-btn";
+            btnUp.textContent = "↑";
+            btnUp.disabled = i === 0;
+            btnUp.onclick = () => this.moveItem(i, -1);
+
+            let btnDown = document.createElement("button");
+            btnDown.type = "button";
+            btnDown.className = "sc-mini-btn";
+            btnDown.textContent = "↓";
+            btnDown.disabled = i === this.items.length - 1;
+            btnDown.onclick = () => this.moveItem(i, 1);
+
+            let btnEdit = document.createElement("button");
+            btnEdit.type = "button";
+            btnEdit.className = "sc-mini-btn";
+            btnEdit.textContent = "Edit";
+            btnEdit.onclick = () => this.startEdit(i);
+
+            let btnDel = document.createElement("button");
+            btnDel.type = "button";
+            btnDel.className = "sc-mini-btn danger";
+            btnDel.textContent = "Del";
+            btnDel.onclick = () => this.deleteItem(i);
+
+            actions.appendChild(btnUp);
+            actions.appendChild(btnDown);
+            actions.appendChild(btnEdit);
+            actions.appendChild(btnDel);
+
+            row.appendChild(lbl);
+            row.appendChild(bind);
+            row.appendChild(actions);
+            this.editorListEl.appendChild(row);
+        }
+    }
+
+    moveItem(index: number, delta: number) {
+        let target = index + delta;
+        if (target < 0 || target >= this.items.length) return;
+        let tmp = this.items[index];
+        this.items[index] = this.items[target];
+        this.items[target] = tmp;
+        if (this.editingIndex === index) this.editingIndex = target;
+        else if (this.editingIndex === target) this.editingIndex = index;
+        this.saveItems();
+        this.renderDock();
+        this.renderEditorList();
+    }
+
+    deleteItem(index: number) {
+        if (index < 0 || index >= this.items.length) return;
+        this.items.splice(index, 1);
+        if (this.editingIndex === index) {
+            this.resetForm();
+        } else if (this.editingIndex > index) {
+            this.editingIndex--;
+        }
+        this.saveItems();
+        this.renderDock();
+        this.renderEditorList();
+    }
+
+    syncFormTypeVisibility() {
+        let t = this.typeSelect ? this.typeSelect.value : "chord";
+        if (this.chordFieldsEl) this.chordFieldsEl.classList.toggle("hide", t !== "chord");
+        if (this.seqFieldsEl) this.seqFieldsEl.classList.toggle("hide", t !== "sequence");
+        if (this.wheelFieldsEl) this.wheelFieldsEl.classList.toggle("hide", t !== "wheel");
+    }
+
+    startEdit(index: number) {
+        let item = this.items[index];
+        if (!item) return;
+        this.editingIndex = index;
+        if (this.formTitleEl) this.formTitleEl.textContent = `Edit Shortcut: ${item.label}`;
+        if (this.saveBtn) this.saveBtn.textContent = "Save Changes";
+        if (this.cancelBtn) this.cancelBtn.classList.remove("hide");
+        if (this.labelInput) this.labelInput.value = item.label;
+        if (this.typeSelect) this.typeSelect.value = item.action.kind;
+        this.syncFormTypeVisibility();
+
+        if (item.action.kind === "chord") {
+            let mods = item.action.modifiers || [];
+            if (this.modCtrl) this.modCtrl.checked = mods.indexOf("ControlLeft") >= 0;
+            if (this.modShift) this.modShift.checked = mods.indexOf("ShiftLeft") >= 0;
+            if (this.modAlt) this.modAlt.checked = mods.indexOf("AltLeft") >= 0;
+            if (this.modMeta) this.modMeta.checked = mods.indexOf("MetaLeft") >= 0;
+            if (this.keySelect) this.keySelect.value = item.action.code;
+        } else if (item.action.kind === "sequence") {
+            for (let i = 0; i < 4; i++) {
+                let sel = this.seqSelects[i];
+                if (sel) {
+                    sel.value = item.action.steps[i] ? item.action.steps[i].code : "";
+                }
+            }
+        } else if (item.action.kind === "wheel" && this.wheelSelect) {
+            if (item.action.ctrl && item.action.dy > 0) this.wheelSelect.value = "zoom_in";
+            else if (item.action.ctrl && item.action.dy < 0) this.wheelSelect.value = "zoom_out";
+            else if (item.action.dy > 0) this.wheelSelect.value = "scroll_up";
+            else this.wheelSelect.value = "scroll_down";
+        }
+    }
+
+    resetForm() {
+        this.editingIndex = -1;
+        if (this.formTitleEl) this.formTitleEl.textContent = "Add Custom Shortcut";
+        if (this.saveBtn) this.saveBtn.textContent = "Add Shortcut";
+        if (this.cancelBtn) this.cancelBtn.classList.add("hide");
+        if (this.labelInput) this.labelInput.value = "";
+        if (this.typeSelect) this.typeSelect.value = "chord";
+        if (this.modCtrl) this.modCtrl.checked = true;
+        if (this.modShift) this.modShift.checked = false;
+        if (this.modAlt) this.modAlt.checked = false;
+        if (this.modMeta) this.modMeta.checked = false;
+        if (this.keySelect) this.keySelect.value = "KeyZ";
+        this.syncFormTypeVisibility();
+    }
+
+    saveFormItem() {
+        let kind = this.typeSelect ? this.typeSelect.value : "chord";
+        let action: ShortcutAction;
+        let icon: string | undefined = undefined;
+
+        if (kind === "chord") {
+            let mods: ShortcutModifier[] = [];
+            if (this.modCtrl && this.modCtrl.checked) mods.push("ControlLeft");
+            if (this.modShift && this.modShift.checked) mods.push("ShiftLeft");
+            if (this.modAlt && this.modAlt.checked) mods.push("AltLeft");
+            if (this.modMeta && this.modMeta.checked) mods.push("MetaLeft");
+            let code = this.keySelect ? this.keySelect.value : "KeyZ";
+            let opt = SHORTCUT_KEY_MAP.get(code);
+            action = { kind: "chord", modifiers: mods, code, key: opt ? opt.key : code };
+        } else if (kind === "sequence") {
+            let steps: ShortcutKeyStep[] = [];
+            for (let i = 0; i < 4; i++) {
+                let sel = this.seqSelects[i];
+                if (sel && sel.value) {
+                    let opt = SHORTCUT_KEY_MAP.get(sel.value);
+                    steps.push({ code: sel.value, key: opt ? opt.key : sel.value });
+                }
+            }
+            if (steps.length === 0) return;
+            action = { kind: "sequence", steps, delayMs: 130 };
+        } else {
+            let wv = this.wheelSelect ? this.wheelSelect.value : "zoom_in";
+            if (wv === "zoom_in") {
+                action = { kind: "wheel", dy: 120, ctrl: true };
+                icon = "zoom_in";
+            } else if (wv === "zoom_out") {
+                action = { kind: "wheel", dy: -120, ctrl: true };
+                icon = "zoom_out";
+            } else if (wv === "scroll_up") {
+                action = { kind: "wheel", dy: 120, ctrl: false };
+                icon = "page_up";
+            } else {
+                action = { kind: "wheel", dy: -120, ctrl: false };
+                icon = "page_down";
+            }
+        }
+
+        let label = this.labelInput ? this.labelInput.value.trim() : "";
+        if (!label) {
+            label = formatShortcutAction(action).slice(0, 6);
+        }
+
+        if (this.editingIndex >= 0 && this.editingIndex < this.items.length) {
+            let existing = this.items[this.editingIndex];
+            this.items[this.editingIndex] = {
+                id: existing.id,
+                label,
+                icon: icon !== undefined ? icon : existing.icon,
+                action,
+            };
+        } else {
+            this.items.push({
+                id: `sc_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+                label,
+                icon,
+                action,
+            });
+        }
+
+        this.saveItems();
+        this.resetForm();
+        this.renderDock();
+        this.renderEditorList();
+    }
+
+    openModal() {
+        if (!this.modalEl) return;
+        this.resetForm();
+        this.renderEditorList();
+        this.modalEl.classList.remove("hide");
+    }
+
+    closeModal() {
+        if (!this.modalEl) return;
+        this.modalEl.classList.add("hide");
+    }
+}
+
 let settings: Settings;
 let hudOverlay: HudOverlay;
 let tabletEngine: TabletEngine;
 let pointerHandler: PointerHandler;
+let shortcutManager: ShortcutManager;
 const screenWakeLock = new ScreenWakeLock();
 let activeWs: WebSocket | null = null;
 let reconnectTimer: any = null;
@@ -1755,7 +2789,18 @@ function init() {
             pointerHandler.webSocket = ws;
         }
 
+        if (!shortcutManager) {
+            shortcutManager = new ShortcutManager(ws);
+        } else {
+            shortcutManager.webSocket = ws;
+            shortcutManager.clearSequenceTimers();
+            shortcutManager.syncDockState();
+        }
+
         hudOverlay.setDisconnected(false);
+        if (pointerHandler.softEraser) {
+            hudOverlay.applyStateBadge("eraser");
+        }
         screenWakeLock.setActive(true);
         ws.send('"GetCapturableList"');
     };
@@ -1802,6 +2847,9 @@ function init() {
         activeWs = null;
         if (pointerHandler) {
             pointerHandler.setDrawingUi(false);
+        }
+        if (shortcutManager) {
+            shortcutManager.clearSequenceTimers();
         }
         if (hudOverlay) {
             hudOverlay.setDisconnected(true);
@@ -1856,3 +2904,26 @@ window.addEventListener("pointerdown", () => {
         screenWakeLock.acquire();
     }
 }, { passive: true });
+
+// Prevent iPadOS / Safari pinch-to-zoom and double-tap-to-zoom across the app
+document.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
+document.addEventListener("gesturechange", (e) => e.preventDefault(), { passive: false });
+document.addEventListener("dblclick", (e) => e.preventDefault(), { passive: false });
+
+let lastTouchEndMs = 0;
+document.addEventListener("touchend", (e) => {
+    let now = Date.now();
+    if (now - lastTouchEndMs <= 320) {
+        let target = e.target as HTMLElement | null;
+        let inMain = !!(target && target.closest("#main"));
+        let isInteractiveControl = !!(
+            target &&
+            !target.closest("#shortcut_dock") &&
+            target.closest("input, select, textarea, option, button, label, a")
+        );
+        if (inMain || !isInteractiveControl) {
+            e.preventDefault();
+        }
+    }
+    lastTouchEndMs = now;
+}, { passive: false });

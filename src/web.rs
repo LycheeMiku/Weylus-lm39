@@ -41,11 +41,11 @@ pub const STYLE_CSS: &str = std::include_str!("../www/static/style.css");
 pub const LIB_JS: &str = std::include_str!("../www/static/lib.js");
 
 const CERT_SETUP_HTML: &str = r##"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>Weylus HTTPS 证书安装 / CA Setup</title>
+<title>Weylus HTTPS CA Setup</title>
 <style>
   :root { color-scheme: dark light; }
   body { margin: 0; padding: 24px 18px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #111827; color: #f3f4f6; display: flex; justify-content: center; }
@@ -58,28 +58,26 @@ const CERT_SETUP_HTML: &str = r##"<!DOCTYPE html>
   ol { margin: 16px 0; padding-left: 20px; font-size: 14px; line-height: 1.7; color: #e5e7eb; }
   li { margin-bottom: 8px; }
   b { color: #93c5fd; }
-  .note { font-size: 12px; color: #9ca3af; margin-top: 12px; line-height: 1.5; }
   @media (prefers-color-scheme: light) {
     body { background: #f3f4f6; color: #111827; }
     .card { background: #fff; border-color: #e5e7eb; }
     ol { color: #1f2937; }
     b { color: #1d4ed8; }
-    p.sub, .note { color: #4b5563; }
+    p.sub { color: #4b5563; }
   }
 </style>
 </head>
 <body>
 <div class="card">
-  <h1>Weylus HTTPS 证书安装</h1>
-  <p class="sub">仅需在 iPad 信任一次本机证书，之后扫码打开 <b>HTTPS</b> 零安全警告，并自动启用原生屏幕常亮（更换 Wi-Fi/IP 无需重装）。</p>
-  <a class="btn btn-primary" href="/ca.crt">1. 下载信任证书 (Weylus Local CA)</a>
+  <h1>Weylus HTTPS CA Setup</h1>
+  <p class="sub">Install and trust this local CA certificate once on your iPad to connect over <b>HTTPS</b> with no warnings and enable native Screen Wake Lock (survives Wi-Fi / IP changes).</p>
+  <a class="btn btn-primary" href="/ca.crt">1. Download CA Certificate (Weylus Local CA)</a>
   <ol>
-    <li>点击上方按钮后，在弹窗中选择 <b>允许</b> 下载描述文件。</li>
-    <li>打开 iPad <b>设置 → 通用 → VPN与设备管理</b>，安装 <b>Weylus Local CA</b>。</li>
-    <li>打开 <b>设置 → 通用 → 关于本机 → 证书信任设置</b>，开启 <b>Weylus Local CA</b> 的完全信任。</li>
+    <li>Tap the button above and choose <b>Allow</b> to download the configuration profile.</li>
+    <li>Open <b>Settings &rarr; General &rarr; VPN &amp; Device Management</b> and install <b>Weylus Local CA</b>.</li>
+    <li>Open <b>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</b> and enable full trust for <b>Weylus Local CA</b>.</li>
   </ol>
-  <a class="btn btn-secondary" id="open_https" href="#">2. 完成信任，打开 Weylus (HTTPS)</a>
-  <p class="note">Only required once per iPad. Settings → General → VPN &amp; Device Management → Install Profile → Settings → General → About → Certificate Trust Settings → Enable Weylus Local CA.</p>
+  <a class="btn btn-secondary" id="open_https" href="#">2. Open Weylus (HTTPS)</a>
 </div>
 <script>
   document.getElementById("open_https").href = "https://" + location.host + "/" + location.search;

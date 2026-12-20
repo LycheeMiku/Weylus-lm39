@@ -499,12 +499,13 @@ impl InputDevice for UInputDevice {
                             self.pen_touching = true;
                             self.send(self.stylus_fd, ET_KEY, EC_KEY_TOUCH, 1);
                         }
-                        if !self.tool_pen_active && !event.buttons.contains(Button::ERASER) {
+                        let is_eraser = event.buttons.contains(Button::ERASER)
+                            || event.button == Button::ERASER;
+                        if !is_eraser && !self.tool_pen_active {
                             self.send(self.stylus_fd, ET_KEY, EC_KEY_TOOL_PEN, 1);
                             self.send(self.stylus_fd, ET_KEY, EC_KEY_TOOL_RUBBER, 0);
                             self.tool_pen_active = true;
-                        }
-                        if let Button::ERASER = event.button {
+                        } else if is_eraser {
                             self.send(self.stylus_fd, ET_KEY, EC_KEY_TOOL_PEN, 0);
                             self.send(self.stylus_fd, ET_KEY, EC_KEY_TOOL_RUBBER, 1);
                             self.tool_pen_active = false;

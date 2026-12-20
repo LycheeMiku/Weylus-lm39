@@ -122,18 +122,8 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
         send_message(&mut self.sender, message)
     }
 
-    fn process_wheel_event(&mut self, event: &WheelEvent) {
-        match &mut self.input_device {
-            Some(i) => i.send_wheel_event(event),
-            None => warn!("Input device is not initialized, cannot process WheelEvent!"),
-        }
-    }
-
-    fn process_pointer_event(&mut self, event: &PointerEvent) {
-        if let Some(i) = self.input_device.as_mut() {
-            i.send_pointer_event(event);
-        } else {
-            // Lazy init input device with default capturable if not already initialized
+    fn ensure_input_device(&mut self) -> Option<&mut Box<dyn InputDevice>> {
+        if self.input_device.is_none() {
             if self.capturables.is_empty() {
                 self.capturables = get_capturables(
                     #[cfg(target_os = "linux")]
@@ -146,27 +136,40 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                 let capturable = self.capturables[0].clone();
                 #[cfg(target_os = "windows")]
                 {
-                    let mut dev = crate::input::autopilot_device_win::WindowsInput::new(capturable);
-                    dev.send_pointer_event(event);
+                    let dev = crate::input::autopilot_device_win::WindowsInput::new(capturable);
                     self.input_device = Some(Box::new(dev));
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
-                    let mut dev = crate::input::autopilot_device::AutoPilotDevice::new(capturable);
-                    dev.send_pointer_event(event);
+                    let dev = crate::input::autopilot_device::AutoPilotDevice::new(capturable);
                     self.input_device = Some(Box::new(dev));
                 }
-            } else {
-                warn!("No display capturable found, cannot process PointerEvent!");
             }
+        }
+        self.input_device.as_mut()
+    }
+
+    fn process_wheel_event(&mut self, event: &WheelEvent) {
+        if let Some(i) = self.ensure_input_device() {
+            i.send_wheel_event(event);
+        } else {
+            warn!("No display capturable found, cannot process WheelEvent!");
+        }
+    }
+
+    fn process_pointer_event(&mut self, event: &PointerEvent) {
+        if let Some(i) = self.ensure_input_device() {
+            i.send_pointer_event(event);
+        } else {
+            warn!("No display capturable found, cannot process PointerEvent!");
         }
     }
 
     fn process_keyboard_event(&mut self, event: &KeyboardEvent) {
-        if let Some(i) = self.input_device.as_mut() {
+        if let Some(i) = self.ensure_input_device() {
             i.send_keyboard_event(event);
         } else {
-            warn!("Input device is not initialized, cannot process KeyboardEvent!");
+            warn!("No display capturable found, cannot process KeyboardEvent!");
         }
     }
 
@@ -366,7 +369,7 @@ impl Drop for HighResSleeper {
 
 fn is_hover_move(ev: &PointerEvent) -> bool {
     ev.event_type == PointerEventType::MOVE
-        && !ev.buttons.intersects(Button::PRIMARY | Button::SECONDARY | Button::AUXILARY | Button::ERASER)
+        && !ev.buttons.intersects(Button::PRIMARY | Button::SECONDARY | Button::AUXILARY)
         && ev.pressure == 0.0
 }
 
@@ -396,7 +399,10 @@ impl WsWeylusReceiver {
         while pending.len() >= 2 {
             let should_drop_front = match (&pending[0], &pending[1]) {
                 (MessageInbound::PointerEvent(a), MessageInbound::PointerEvent(b)) => {
-                    is_hover_move(a) && is_hover_move(b) && a.pointer_type == b.pointer_type
+                    is_hover_move(a)
+                        && is_hover_move(b)
+                        && a.pointer_type == b.pointer_type
+                        && a.buttons == b.buttons
                 }
                 _ => false,
             };
@@ -811,6 +817,49 @@ mod tests {
         match &q[1] {
             MessageInbound::PointerEvent(ev) => assert_eq!(ev.event_type, PointerEventType::DOWN),
             _ => panic!("expected down event"),
+        }
+    }
+
+    #[test]
+    fn test_coalesce_pending_eraser_hover_preserves_mode_switch() {
+        let mut q = VecDeque::new();
+        // Normal hover
+        q.push_back(MessageInbound::PointerEvent(make_pen_event(
+            PointerEventType::MOVE,
+            Button::NONE,
+            0.0,
+            0.1,
+            1000,
+        )));
+        // Switch to soft eraser hover: must NOT coalesce across button change
+        q.push_back(MessageInbound::PointerEvent(make_pen_event(
+            PointerEventType::MOVE,
+            Button::ERASER,
+            0.0,
+            0.2,
+            1004,
+        )));
+        q.push_back(MessageInbound::PointerEvent(make_pen_event(
+            PointerEventType::MOVE,
+            Button::ERASER,
+            0.0,
+            0.3,
+            1008,
+        )));
+
+        WsWeylusReceiver::coalesce_pending(&mut q);
+        // First normal hover stays because buttons differ from second;
+        // after popping it, the two eraser hovers coalesce into one.
+        assert_eq!(q.len(), 3);
+        q.pop_front();
+        WsWeylusReceiver::coalesce_pending(&mut q);
+        assert_eq!(q.len(), 1);
+        match &q[0] {
+            MessageInbound::PointerEvent(ev) => {
+                assert_eq!(ev.buttons, Button::ERASER);
+                assert!((ev.x - 0.3).abs() < 1e-6);
+            }
+            _ => panic!("expected eraser hover pointer event"),
         }
     }
 }
