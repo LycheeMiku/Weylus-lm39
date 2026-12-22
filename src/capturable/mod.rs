@@ -54,6 +54,11 @@ pub trait Capturable: Send + BoxCloneCapturable {
     /// Useful to focus the window on input.
     fn before_input(&mut self) -> Result<(), Box<dyn Error>>;
 
+    /// Preferred display refresh rate in Hz, if known.
+    fn refresh_rate_hz(&self) -> Option<u32> {
+        None
+    }
+
     /// Return a Recorder that can record the current capturable.
     fn recorder(&self, capture_cursor: bool) -> Result<Box<dyn Recorder>, Box<dyn Error>>;
 }
@@ -156,6 +161,7 @@ pub fn get_capturables(
                 format!("Display {} ({}x{} @ {}Hz){}", i + 1, w, h, hz, primary_tag),
                 o.DesktopCoordinates,
                 union_rect,
+                hz,
             );
             capturables.push(Box::new(captr));
         }
@@ -168,6 +174,7 @@ pub fn get_capturables(
                 format!("All Displays ({}x{} @ {}Hz Span)", total_w, total_h, max_hz),
                 union_rect,
                 union_rect,
+                max_hz,
             )));
         }
     }

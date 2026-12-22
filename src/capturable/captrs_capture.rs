@@ -12,15 +12,23 @@ pub struct CaptrsCapturable {
     name: String,
     screen: RECT,
     virtual_screen: RECT,
+    refresh_hz: u32,
 }
 
 impl CaptrsCapturable {
-    pub fn new(id: u8, name: String, screen: RECT, virtual_screen: RECT) -> CaptrsCapturable {
+    pub fn new(
+        id: u8,
+        name: String,
+        screen: RECT,
+        virtual_screen: RECT,
+        refresh_hz: u32,
+    ) -> CaptrsCapturable {
         CaptrsCapturable {
             id,
             name,
             screen,
             virtual_screen,
+            refresh_hz,
         }
     }
 }
@@ -31,6 +39,9 @@ impl Capturable for CaptrsCapturable {
     }
     fn before_input(&mut self) -> Result<(), Box<dyn Error>> {
         Ok(())
+    }
+    fn refresh_rate_hz(&self) -> Option<u32> {
+        Some(self.refresh_hz)
     }
     fn recorder(&self, _capture_cursor: bool) -> Result<Box<dyn Recorder>, Box<dyn Error>> {
         Ok(Box::new(CaptrsRecorder::new(self.id)?))

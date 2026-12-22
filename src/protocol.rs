@@ -185,7 +185,7 @@ pub struct KeyboardEvent {
     pub meta: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PointerEvent {
     pub event_type: PointerEventType,
     pub pointer_id: i64,
@@ -221,4 +221,5 @@ pub trait WeylusSender {
 
 pub trait WeylusReceiver: Iterator<Item = Result<MessageInbound, Self::Error>> {
     type Error: std::error::Error;
+    fn set_target_hover_hz(&mut self, _hz: u32) {}
 }

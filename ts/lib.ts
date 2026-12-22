@@ -329,7 +329,7 @@ class Settings {
         this.hoverRateHz = this.hoverRateSetting === "auto"
             ? this.monitorRefreshHz
             : (Number(this.hoverRateSetting) || 0);
-        this.hoverIntervalMs = this.hoverRateHz > 0 ? (1000.0 / this.hoverRateHz) * 0.85 : 0;
+        this.hoverIntervalMs = this.hoverRateHz > 0 ? (1000.0 / this.hoverRateHz) * 0.75 : 0;
         this.contactRateHz = this.contact_rate_select ? (Number(this.contact_rate_select.value) || 0) : 0;
         this.contactIntervalMs = this.contactRateHz > 0 ? (1000.0 / this.contactRateHz) * 0.85 : 0;
         this.hudMode = this.hud_mode_select ? (this.hud_mode_select.value || "status") : "status";
@@ -1319,6 +1319,7 @@ class PointerHandler {
     hbBytes: Uint8Array<ArrayBuffer>;
     singleEventArr: PointerEvent[] = [null as any];
     lastHoverSentMs: number = 0;
+    lastHoverSentTs: number = 0;
     pendingHoverEvent: PointerEvent | null = null;
     hoverFlushTimer: any = null;
     onHoverFlush: () => void;
@@ -1550,7 +1551,9 @@ class PointerHandler {
             event.pressure === 0 &&
             (this.lastSentButtons & ~32) === 0;
 
-        // Configurable hover rate limiting with trailing-edge flush (default 0 = Native Full refresh rate)
+        let hoverInterval = settings.hoverIntervalMs;
+
+        // Configurable hover rate limiting with trailing-edge flush (default auto = Match Monitor)
         if (isPureHoverMove) {
             if (this.isDrawingUi) {
                 this.activeContactPointerId = null;
@@ -1563,7 +1566,6 @@ class PointerHandler {
                 this.clearPendingHover();
                 return;
             }
-            let hoverInterval = settings.hoverIntervalMs;
             if (hoverInterval > 0) {
                 let elapsed = nowMs - this.lastHoverSentMs;
                 if (elapsed < hoverInterval) {
@@ -1581,6 +1583,7 @@ class PointerHandler {
             this.clearPendingHover();
         } else {
             this.clearPendingHover();
+            this.lastHoverSentTs = 0;
             if (!isMove) {
                 this.lastContactSentTs = 0;
             }
@@ -1599,9 +1602,14 @@ class PointerHandler {
         let hudActive = settings.isHudActive();
         let debugActive = settings.debugOverlay && this.debugOverlayEl !== null;
 
-        // Collect coalesced events for active contact moves; hover reuses pre-allocated 1-element array (zero GC)
+        // Collect coalesced events for active contact moves and high/auto-rate hover moves;
+        // single-sample hover falls back to the pre-allocated 1-element array (zero GC)
         let rawEvents: PointerEvent[] | null = null;
-        if (isMove && !isPureHoverMove && typeof (event as any).getCoalescedEvents === "function") {
+        let collectCoalesced =
+            isMove &&
+            (!isPureHoverMove || settings.hoverRateHz === 0 || settings.hoverRateHz >= 60) &&
+            typeof (event as any).getCoalescedEvents === "function";
+        if (collectCoalesced) {
             try {
                 rawEvents = (event as any).getCoalescedEvents();
             } catch (_) {}
@@ -1724,6 +1732,12 @@ class PointerHandler {
                     continue;
                 }
             }
+            if (isPureHoverMove && count > 1 && hoverInterval > 0 && i < count - 1 && this.lastHoverSentTs > 0) {
+                let dtHover = evTs - this.lastHoverSentTs;
+                if (dtHover >= 0 && dtHover < hoverInterval) {
+                    continue;
+                }
+            }
 
             if (debugActive && i === count - 1 && nowMs - this.lastDebugUpdateMs >= 100) {
                 this.lastDebugUpdateMs = nowMs;
@@ -1761,6 +1775,8 @@ class PointerHandler {
 
             if (isContact) {
                 this.lastContactSentTs = evTs;
+            } else if (isPureHoverMove) {
+                this.lastHoverSentTs = evTs;
             }
 
             let btn = ev.button;
