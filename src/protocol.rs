@@ -48,6 +48,8 @@ pub enum MessageInbound {
     ResumeVideo,
     RestartVideo,
     ChooseCustomInputAreas,
+    #[serde(skip)]
+    IdleTick,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

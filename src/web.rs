@@ -322,14 +322,6 @@ async fn serve(
                         let sender_ui_disconnect = sender_ui.clone();
                         let sender_ui_uinput = sender_ui.clone();
                         std::thread::spawn(move || {
-                            #[cfg(windows)]
-                            unsafe {
-                                const THREAD_PRIORITY_HIGHEST: i32 = 2;
-                                winapi::um::processthreadsapi::SetThreadPriority(
-                                    winapi::um::processthreadsapi::GetCurrentThread(),
-                                    THREAD_PRIORITY_HIGHEST,
-                                );
-                            }
                             let client = WeylusClientHandler::new(
                                 sender,
                                 receiver,
@@ -719,16 +711,22 @@ async fn run_server(
 
     semaphore_websocket_shutdown.add_permits(num_clients.load(Ordering::Relaxed));
 
+    let shutdown_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let remaining_clients = num_clients.load(Ordering::Relaxed);
         if remaining_clients == 0 {
             break;
-        } else {
-            debug!("Waiting for remaining clients ({remaining_clients}) to disconnect.");
         }
+        if tokio::time::Instant::now() >= shutdown_deadline {
+            warn!(
+                "Timed out waiting for {remaining_clients} client(s) to disconnect; forcing server shutdown."
+            );
+            break;
+        }
+        debug!("Waiting for remaining clients ({remaining_clients}) to disconnect.");
         tokio::select! {
             _ = notify_disconnect.notified() => (),
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
                 semaphore_websocket_shutdown.add_permits(num_clients.load(Ordering::Relaxed));
             },
         }

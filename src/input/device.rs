@@ -22,4 +22,5 @@ pub trait InputDevice {
         _pressure_sensitivity: f64,
     ) {
     }
+    fn on_idle_tick(&mut self) {}
 }

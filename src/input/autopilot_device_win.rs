@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 use winapi::shared::minwindef::{DWORD, UINT};
-use winapi::shared::windef::{HMONITOR, HWND, POINT, RECT};
-use winapi::shared::winerror::HRESULT;
-use winapi::um::libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryW};
-use winapi::um::wingdi::{GetDeviceCaps, LOGPIXELSX, LOGPIXELSY};
+use winapi::shared::windef::{HWND, POINT};
 use winapi::um::winuser::*;
 
 use crate::capturable::{Capturable, Geometry};
@@ -15,8 +19,190 @@ use crate::protocol::{
     Button, KeyboardEvent, KeyboardEventType, KeyboardLocation, PointerEvent, PointerEventType,
     PointerType, WheelEvent,
 };
+use crate::websocket::HighResSleeper;
 
-const HIMETRIC_PER_INCH: f64 = 2540.0;
+const PEN_FEEDBACK_MODE: u32 = POINTER_FEEDBACK_NONE;
+const MIN_TRANSITION_GAP_US: u64 = 1_000;
+const MAX_CONSECUTIVE_INJECT_FAILURES: u32 = 5;
+const TRACE_MAX_BYTES: u64 = 256 * 1024;
+const SYSCALL_HANG_WARN_MS: u64 = 1_500;
+
+fn freeze_trace_path() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local_app_data).join("Weylus");
+        let _ = fs::create_dir_all(&dir);
+        dir.join("freeze_trace.log")
+    } else {
+        std::env::temp_dir().join("weylus_freeze_trace.log")
+    }
+}
+
+fn append_trace_line(line: &str, truncate_if_large: bool) {
+    let path = freeze_trace_path();
+    let too_large = truncate_if_large
+        && fs::metadata(&path)
+            .map(|m| m.len() > TRACE_MAX_BYTES)
+            .unwrap_or(false);
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if too_large {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts_ms}] {line}");
+        let _ = f.flush();
+        let _ = f.sync_data();
+    }
+}
+
+struct SyscallWatchdogState {
+    epoch: Instant,
+    stop: Mutex<bool>,
+    cv: Condvar,
+    in_syscall: AtomicBool,
+    seq: AtomicU64,
+    start_ms: AtomicU64,
+    flags: AtomicU32,
+    btn_change: AtomicU32,
+    pen_flags: AtomicU32,
+    x: AtomicI32,
+    y: AtomicI32,
+}
+
+struct SyscallWatchdog {
+    state: Arc<SyscallWatchdogState>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SyscallWatchdog {
+    fn new() -> Self {
+        let state = Arc::new(SyscallWatchdogState {
+            epoch: Instant::now(),
+            stop: Mutex::new(false),
+            cv: Condvar::new(),
+            in_syscall: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+            start_ms: AtomicU64::new(0),
+            flags: AtomicU32::new(0),
+            btn_change: AtomicU32::new(0),
+            pen_flags: AtomicU32::new(0),
+            x: AtomicI32::new(0),
+            y: AtomicI32::new(0),
+        });
+        append_trace_line(
+            "[START] WindowsInput initialized (feedback=POINTER_FEEDBACK_NONE, himetric=0, historyCount=0)",
+            true,
+        );
+        let wstate = state.clone();
+        let handle = std::thread::Builder::new()
+            .name("weylus-syscall-watchdog".to_string())
+            .spawn(move || {
+                let mut reported_seq: Option<u64> = None;
+                let mut guard = match wstate.stop.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                while !*guard {
+                    let (g, _) = match wstate.cv.wait_timeout(guard, Duration::from_millis(500)) {
+                        Ok(res) => res,
+                        Err(e) => e.into_inner(),
+                    };
+                    guard = g;
+                    if *guard {
+                        break;
+                    }
+                    if wstate.in_syscall.load(Ordering::Acquire) {
+                        let seq = wstate.seq.load(Ordering::Acquire);
+                        let start_ms = wstate.start_ms.load(Ordering::Relaxed);
+                        let flags = wstate.flags.load(Ordering::Relaxed);
+                        let btn_change = wstate.btn_change.load(Ordering::Relaxed);
+                        let pen_flags = wstate.pen_flags.load(Ordering::Relaxed);
+                        let x = wstate.x.load(Ordering::Relaxed);
+                        let y = wstate.y.load(Ordering::Relaxed);
+                        let now_ms = wstate.epoch.elapsed().as_millis() as u64;
+                        let hung_ms = now_ms.saturating_sub(start_ms);
+                        if hung_ms >= SYSCALL_HANG_WARN_MS
+                            && reported_seq != Some(seq)
+                            && wstate.in_syscall.load(Ordering::Acquire)
+                            && wstate.seq.load(Ordering::Acquire) == seq
+                        {
+                            reported_seq = Some(seq);
+                            let msg = format!(
+                                "[FREEZE] InjectSyntheticPointerInput hung >= {hung_ms}ms! seq={seq} flags={flags:#x} btn={btn_change} pen={pen_flags:#x} pos=({x},{y})"
+                            );
+                            append_trace_line(&msg, false);
+                            warn!("{msg}");
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { state, handle }
+    }
+
+    fn begin(&self, x: i32, y: i32, flags: u32, btn_change: u32, pen_flags: u32) {
+        let now_ms = self.state.epoch.elapsed().as_millis() as u64;
+        self.state.x.store(x, Ordering::Relaxed);
+        self.state.y.store(y, Ordering::Relaxed);
+        self.state.flags.store(flags, Ordering::Relaxed);
+        self.state.btn_change.store(btn_change, Ordering::Relaxed);
+        self.state.pen_flags.store(pen_flags, Ordering::Relaxed);
+        self.state.start_ms.store(now_ms, Ordering::Relaxed);
+        self.state.seq.fetch_add(1, Ordering::Release);
+        self.state.in_syscall.store(true, Ordering::Release);
+    }
+
+    fn end(&self) {
+        self.state.in_syscall.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for SyscallWatchdog {
+    fn drop(&mut self) {
+        if let Ok(mut stop) = self.state.stop.lock() {
+            *stop = true;
+            self.state.cv.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PenIdleAction {
+    None,
+    ExitHover,
+    CancelContact,
+}
+
+fn pen_idle_action(in_range: bool, in_contact: bool, idle_for: Duration) -> PenIdleAction {
+    if in_contact && idle_for >= Duration::from_millis(1500) {
+        PenIdleAction::CancelContact
+    } else if in_range && !in_contact && idle_for >= Duration::from_millis(1200) {
+        PenIdleAction::ExitHover
+    } else {
+        PenIdleAction::None
+    }
+}
+
+fn update_adaptive_backoff(current_backoff_us: u64, call_duration: Duration) -> u64 {
+    if call_duration >= Duration::from_millis(40) {
+        16_000
+    } else if call_duration >= Duration::from_millis(15) {
+        current_backoff_us.max(8_000)
+    } else if call_duration < Duration::from_millis(5) {
+        current_backoff_us.saturating_sub(2_000)
+    } else {
+        current_backoff_us
+    }
+}
 
 #[derive(Default, Debug, Clone, Copy)]
 struct PenStateTracker {
@@ -27,8 +213,6 @@ struct PenStateTracker {
     has_last: bool,
     last_x: i32,
     last_y: i32,
-    last_himetric_x: i32,
-    last_himetric_y: i32,
     last_pressure: u32,
     last_tilt_x: i32,
     last_tilt_y: i32,
@@ -46,8 +230,13 @@ pub struct WindowsInput {
     touch_buf: Vec<POINTER_TYPE_INFO>,
     pen_tracker: PenStateTracker,
     pressed_vks: HashSet<(u16, bool)>,
-    himetric_per_px_x: f64,
-    himetric_per_px_y: f64,
+    sleeper: HighResSleeper,
+    syscall_watchdog: SyscallWatchdog,
+    last_inject_at: Option<Instant>,
+    last_pen_activity: Option<Instant>,
+    backoff_us: u64,
+    consecutive_inject_failures: u32,
+    last_inject_warn_at: Option<Instant>,
     pub stylus_only: bool,
     pub orientation: u16,
     pub pressure_sensitivity: f64,
@@ -55,20 +244,23 @@ pub struct WindowsInput {
 
 impl WindowsInput {
     pub fn new(capturable: Box<dyn Capturable>) -> Self {
-        let (himetric_per_px_x, himetric_per_px_y) = query_himetric_per_px(capturable.as_ref());
         unsafe {
-            InitializeTouchInjection(5, TOUCH_FEEDBACK_INDIRECT);
             Self {
                 capturable: capturable.clone(),
                 autopilot_device: AutoPilotDevice::new(capturable),
-                pointer_device_handle: CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT),
-                touch_device_handle: CreateSyntheticPointerDevice(PT_TOUCH, 5, POINTER_FEEDBACK_INDIRECT),
+                pointer_device_handle: CreateSyntheticPointerDevice(PT_PEN, 1, PEN_FEEDBACK_MODE),
+                touch_device_handle: null_mut(),
                 multitouch_map: HashMap::new(),
                 touch_buf: Vec::with_capacity(5),
                 pen_tracker: PenStateTracker::default(),
                 pressed_vks: HashSet::new(),
-                himetric_per_px_x,
-                himetric_per_px_y,
+                sleeper: HighResSleeper::new(),
+                syscall_watchdog: SyscallWatchdog::new(),
+                last_inject_at: None,
+                last_pen_activity: None,
+                backoff_us: 0,
+                consecutive_inject_failures: 0,
+                last_inject_warn_at: None,
                 stylus_only: false,
                 orientation: 0,
                 pressure_sensitivity: 1.0,
@@ -89,38 +281,229 @@ impl WindowsInput {
         transform_tilt_for_orientation(tilt_x, tilt_y, self.orientation)
     }
 
-    fn exit_pen_hover_if_needed(&mut self) {
-        if !self.pointer_device_handle.is_null()
-            && self.pen_tracker.in_range
-            && !self.pen_tracker.in_contact
+    fn can_log_warn(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .last_inject_warn_at
+            .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(2))
         {
-            let x = self.pen_tracker.last_x;
-            let y = self.pen_tracker.last_y;
-            let hx = self.pen_tracker.last_himetric_x;
-            let hy = self.pen_tracker.last_himetric_y;
-            let pen_flags =
-                compute_pen_flags(self.pen_tracker.barrel_down, self.pen_tracker.eraser_down, false);
-            let pen_mask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
-            unsafe {
-                inject_synthetic_pen_frame(
-                    self.pointer_device_handle,
-                    x,
-                    y,
-                    hx,
-                    hy,
-                    POINTER_FLAG_PRIMARY | POINTER_FLAG_UPDATE,
-                    POINTER_CHANGE_NONE,
-                    pen_flags,
-                    pen_mask,
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-            }
-            self.pen_tracker.in_range = false;
-            self.pen_tracker.has_last = false;
+            self.last_inject_warn_at = Some(now);
+            true
+        } else {
+            false
         }
+    }
+
+    fn reset_pen_device(&mut self) {
+        warn!("Resetting synthetic pen device to recover win32k pointer state");
+        append_trace_line("[RESET] Resetting synthetic pen device", false);
+        unsafe {
+            if !self.pointer_device_handle.is_null() {
+                DestroySyntheticPointerDevice(self.pointer_device_handle);
+            }
+            self.pointer_device_handle =
+                CreateSyntheticPointerDevice(PT_PEN, 1, PEN_FEEDBACK_MODE);
+        }
+        self.pen_tracker = PenStateTracker::default();
+        self.consecutive_inject_failures = 0;
+        self.last_pen_activity = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inject_pen_frame_checked(
+        &mut self,
+        x: i32,
+        y: i32,
+        pointer_flags: u32,
+        button_change_type: u32,
+        pen_flags: u32,
+        pen_mask: u32,
+        pressure: u32,
+        rotation: u32,
+        tilt_x: i32,
+        tilt_y: i32,
+        min_gap_us: u64,
+    ) -> bool {
+        if self.pointer_device_handle.is_null() {
+            self.pointer_device_handle =
+                unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, PEN_FEEDBACK_MODE) };
+            if self.pointer_device_handle.is_null() {
+                if self.can_log_warn() {
+                    let err = std::io::Error::last_os_error();
+                    let msg = format!(
+                        "[ERR] Synthetic pen device handle is null and creation failed: {err}"
+                    );
+                    append_trace_line(&msg, false);
+                    warn!("{msg}");
+                }
+                return false;
+            }
+        }
+
+        let required_gap_us = min_gap_us.max(self.backoff_us);
+        if required_gap_us > 0 {
+            if let Some(prev) = self.last_inject_at {
+                let elapsed_us = prev.elapsed().as_micros() as u64;
+                if elapsed_us < required_gap_us {
+                    self.sleeper.sleep_micros(required_gap_us - elapsed_us);
+                }
+            }
+        }
+
+        let is_transition = (pointer_flags & (POINTER_FLAG_DOWN | POINTER_FLAG_UP)) != 0
+            || (pointer_flags & POINTER_FLAG_INRANGE) == 0
+            || button_change_type != POINTER_CHANGE_NONE;
+        if is_transition && tracing::enabled!(tracing::Level::DEBUG) {
+            append_trace_line(
+                &format!(
+                    "[TX] flags={pointer_flags:#x} btn={button_change_type} pen={pen_flags:#x} mask={pen_mask:#x} p={pressure} pos=({x},{y})"
+                ),
+                false,
+            );
+        }
+
+        self.syscall_watchdog
+            .begin(x, y, pointer_flags, button_change_type, pen_flags);
+        let t0 = Instant::now();
+        let ret = unsafe {
+            inject_synthetic_pen_frame(
+                self.pointer_device_handle,
+                x,
+                y,
+                pointer_flags,
+                button_change_type,
+                pen_flags,
+                pen_mask,
+                pressure,
+                rotation,
+                tilt_x,
+                tilt_y,
+            )
+        };
+        let elapsed = t0.elapsed();
+        self.syscall_watchdog.end();
+        self.last_inject_at = Some(Instant::now());
+        self.backoff_us = update_adaptive_backoff(self.backoff_us, elapsed);
+
+        if elapsed >= Duration::from_millis(50) {
+            let msg = format!(
+                "[SLOW] InjectSyntheticPointerInput stalled for {}ms (flags={pointer_flags:#x} btn={button_change_type} backoff={}us)",
+                elapsed.as_millis(),
+                self.backoff_us
+            );
+            append_trace_line(&msg, false);
+            if self.can_log_warn() {
+                warn!("{msg}");
+            }
+        }
+
+        if ret != 0 {
+            self.consecutive_inject_failures = 0;
+            true
+        } else {
+            self.consecutive_inject_failures = self.consecutive_inject_failures.saturating_add(1);
+            let err = std::io::Error::last_os_error();
+            let msg = format!(
+                "[ERR] InjectSyntheticPointerInput failed (flags={pointer_flags:#x}, change={button_change_type}, err={err}, streak={})",
+                self.consecutive_inject_failures
+            );
+            append_trace_line(&msg, false);
+            if self.can_log_warn() {
+                warn!("{msg}");
+            }
+            false
+        }
+    }
+
+    fn force_pen_leave(&mut self, canceled: bool) {
+        if !self.pen_tracker.in_range && !self.pen_tracker.in_contact {
+            return;
+        }
+        let x = self.pen_tracker.last_x;
+        let y = self.pen_tracker.last_y;
+        let pen_flags =
+            compute_pen_flags(self.pen_tracker.barrel_down, self.pen_tracker.eraser_down, false);
+
+        if self.pen_tracker.in_contact {
+            let btn_up = if self.pen_tracker.barrel_down {
+                POINTER_CHANGE_SECONDBUTTON_UP
+            } else {
+                POINTER_CHANGE_FIRSTBUTTON_UP
+            };
+            let mut up_flags = POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UP;
+            if canceled {
+                up_flags |= POINTER_FLAG_CANCELED;
+            }
+            let ok = self.inject_pen_frame_checked(
+                x,
+                y,
+                up_flags,
+                btn_up,
+                pen_flags,
+                PEN_MASK_NONE,
+                0,
+                0,
+                0,
+                0,
+                MIN_TRANSITION_GAP_US,
+            );
+            if !ok {
+                self.reset_pen_device();
+                return;
+            }
+        }
+
+        let ok = self.inject_pen_frame_checked(
+            x,
+            y,
+            POINTER_FLAG_UPDATE,
+            POINTER_CHANGE_NONE,
+            pen_flags,
+            PEN_MASK_NONE,
+            0,
+            0,
+            0,
+            0,
+            MIN_TRANSITION_GAP_US,
+        );
+        if !ok {
+            self.reset_pen_device();
+            return;
+        }
+
+        self.pen_tracker = PenStateTracker::default();
+        self.last_pen_activity = None;
+    }
+
+    fn release_all_touches(&mut self) {
+        if self.multitouch_map.is_empty() || self.touch_device_handle.is_null() {
+            self.multitouch_map.clear();
+            return;
+        }
+        unsafe {
+            self.touch_buf.clear();
+            for info in self.multitouch_map.values_mut() {
+                let ti = info.u.touchInfo_mut();
+                ti.pointerInfo.pointerFlags =
+                    (ti.pointerInfo.pointerFlags & POINTER_FLAG_PRIMARY)
+                        | POINTER_FLAG_UP
+                        | POINTER_FLAG_CANCELED;
+                ti.pointerInfo.ButtonChangeType = POINTER_CHANGE_FIRSTBUTTON_UP;
+                self.touch_buf.push(*info);
+            }
+            if !self.touch_buf.is_empty() {
+                let ok = InjectSyntheticPointerInput(
+                    self.touch_device_handle,
+                    self.touch_buf.as_ptr(),
+                    self.touch_buf.len() as u32,
+                );
+                if ok == 0 && self.can_log_warn() {
+                    let err = std::io::Error::last_os_error();
+                    warn!("Failed to release active synthetic touch contacts: {err}");
+                }
+            }
+        }
+        self.multitouch_map.clear();
     }
 }
 
@@ -337,12 +720,11 @@ fn is_meta_vk(vk: u16) -> bool {
     vk == VK_LWIN as u16 || vk == VK_RWIN as u16
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn inject_synthetic_pen_frame(
     handle: *mut HSYNTHETICPOINTERDEVICE__,
     x: i32,
     y: i32,
-    hx: i32,
-    hy: i32,
     pointer_flags: u32,
     button_change_type: u32,
     pen_flags: u32,
@@ -365,11 +747,11 @@ unsafe fn inject_synthetic_pen_frame(
             sourceDevice: null_mut(),
             hwndTarget: 0 as HWND,
             ptPixelLocation: POINT { x, y },
-            ptHimetricLocation: POINT { x: hx, y: hy },
-            ptPixelLocationRaw: POINT { x, y },
-            ptHimetricLocationRaw: POINT { x: hx, y: hy },
+            ptHimetricLocation: POINT { x: 0, y: 0 },
+            ptPixelLocationRaw: POINT { x: 0, y: 0 },
+            ptHimetricLocationRaw: POINT { x: 0, y: 0 },
             dwTime: 0,
-            historyCount: 1,
+            historyCount: 0,
             InputData: 0,
             dwKeyStates: 0,
             PerformanceCount: 0,
@@ -385,141 +767,37 @@ unsafe fn inject_synthetic_pen_frame(
     InjectSyntheticPointerInput(handle, &pointer_type_info, 1)
 }
 
-fn query_himetric_per_px(capturable: &dyn Capturable) -> (f64, f64) {
-    let mut dpi_x: f64 = 0.0;
-    let mut dpi_y: f64 = 0.0;
-
-    if let Ok(Geometry::VirtualScreen(_, _, width, height, left, top)) = capturable.geometry() {
-        let rc = RECT {
-            left,
-            top,
-            right: left + width as i32,
-            bottom: top + height as i32,
-        };
-        unsafe {
-            let hmon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
-            if !hmon.is_null() {
-                let shcore_name: Vec<u16> = "shcore.dll\0".encode_utf16().collect();
-                let shcore = LoadLibraryW(shcore_name.as_ptr());
-                if !shcore.is_null() {
-                    let proc = GetProcAddress(shcore, b"GetDpiForMonitor\0".as_ptr() as *const i8);
-                    if !proc.is_null() {
-                        const MDT_EFFECTIVE_DPI: u32 = 0;
-                        let func: extern "system" fn(HMONITOR, u32, *mut UINT, *mut UINT) -> HRESULT =
-                            std::mem::transmute(proc);
-                        let mut mx: UINT = 0;
-                        let mut my: UINT = 0;
-                        if func(hmon, MDT_EFFECTIVE_DPI, &mut mx, &mut my) == 0 && mx > 0 && my > 0 {
-                            dpi_x = mx as f64;
-                            dpi_y = my as f64;
-                        }
-                    }
-                    FreeLibrary(shcore);
-                }
-            }
-        }
-    }
-
-    if dpi_x <= 0.0 || dpi_y <= 0.0 {
-        unsafe {
-            let hdc = GetDC(null_mut());
-            if !hdc.is_null() {
-                let gx = GetDeviceCaps(hdc, LOGPIXELSX);
-                let gy = GetDeviceCaps(hdc, LOGPIXELSY);
-                ReleaseDC(null_mut(), hdc);
-                if gx > 0 && gy > 0 {
-                    dpi_x = gx as f64;
-                    dpi_y = gy as f64;
-                }
-            }
-        }
-    }
-
-    if dpi_x <= 0.0 || dpi_y <= 0.0 {
-        dpi_x = 96.0;
-        dpi_y = 96.0;
-    }
-
-    (HIMETRIC_PER_INCH / dpi_x, HIMETRIC_PER_INCH / dpi_y)
-}
-
-fn compute_pixel_and_himetric(
+fn compute_virtual_pixel(
     offset_x: i32,
     offset_y: i32,
     width: u32,
     height: u32,
     tx: f64,
     ty: f64,
-    himetric_per_px_x: f64,
-    himetric_per_px_y: f64,
-) -> (i32, i32, i32, i32) {
+) -> (i32, i32) {
     let max_x = (offset_x + width as i32 - 1).max(offset_x);
     let max_y = (offset_y + height as i32 - 1).max(offset_y);
-    let fx = (offset_x as f64 + tx * (width as f64 - 1.0)).clamp(offset_x as f64, max_x as f64);
-    let fy = (offset_y as f64 + ty * (height as f64 - 1.0)).clamp(offset_y as f64, max_y as f64);
-    let x = fx.round() as i32;
-    let y = fy.round() as i32;
-    let hx = (fx * himetric_per_px_x).round() as i32;
-    let hy = (fy * himetric_per_px_y).round() as i32;
-    (x, y, hx, hy)
+    let x = ((offset_x as f64 + tx * (width as f64 - 1.0)).round() as i32).clamp(offset_x, max_x);
+    let y = ((offset_y as f64 + ty * (height as f64 - 1.0)).round() as i32).clamp(offset_y, max_y);
+    (x, y)
 }
 
 impl Drop for WindowsInput {
     fn drop(&mut self) {
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            append_trace_line("[DROP] WindowsInput dropping", false);
+        }
         // Release any keys still held down to prevent stuck modifiers on abrupt disconnect
         for &(vk, extended) in self.pressed_vks.iter() {
             send_win32_vk(vk, extended, true);
         }
         self.pressed_vks.clear();
 
+        self.force_pen_leave(true);
+        self.release_all_touches();
+
         unsafe {
             if !self.pointer_device_handle.is_null() {
-                if self.pen_tracker.in_range {
-                    let x = self.pen_tracker.last_x;
-                    let y = self.pen_tracker.last_y;
-                    let hx = self.pen_tracker.last_himetric_x;
-                    let hy = self.pen_tracker.last_himetric_y;
-                    let pen_flags =
-                        compute_pen_flags(self.pen_tracker.barrel_down, self.pen_tracker.eraser_down, false);
-                    let pen_mask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
-                    if self.pen_tracker.in_contact {
-                        let btn_up = if self.pen_tracker.barrel_down {
-                            POINTER_CHANGE_SECONDBUTTON_UP
-                        } else {
-                            POINTER_CHANGE_FIRSTBUTTON_UP
-                        };
-                        inject_synthetic_pen_frame(
-                            self.pointer_device_handle,
-                            x,
-                            y,
-                            hx,
-                            hy,
-                            POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
-                            btn_up,
-                            pen_flags,
-                            pen_mask,
-                            0,
-                            0,
-                            0,
-                            0,
-                        );
-                    }
-                    inject_synthetic_pen_frame(
-                        self.pointer_device_handle,
-                        x,
-                        y,
-                        hx,
-                        hy,
-                        POINTER_FLAG_PRIMARY | POINTER_FLAG_UPDATE,
-                        POINTER_CHANGE_NONE,
-                        pen_flags,
-                        pen_mask,
-                        0,
-                        0,
-                        0,
-                        0,
-                    );
-                }
                 DestroySyntheticPointerDevice(self.pointer_device_handle);
                 self.pointer_device_handle = std::ptr::null_mut();
             }
@@ -533,6 +811,7 @@ impl Drop for WindowsInput {
 
 impl InputDevice for WindowsInput {
     fn send_wheel_event(&mut self, event: &WheelEvent) {
+        self.force_pen_leave(false);
         unsafe {
             if event.dy != 0 {
                 let mut input = INPUT {
@@ -600,18 +879,9 @@ impl InputDevice for WindowsInput {
         let tx = tx.clamp(0.0, 1.0);
         let ty = ty.clamp(0.0, 1.0);
 
-        // Virtual-screen pixel & sub-pixel HIMETRIC coordinates for synthetic pointer injection
-        // In Windows SyntheticPointerDevice, coordinates are relative to the virtual desktop bounding box origin (always >= 0)
-        let (x, y, hx, hy) = compute_pixel_and_himetric(
-            offset_x,
-            offset_y,
-            width,
-            height,
-            tx,
-            ty,
-            self.himetric_per_px_x,
-            self.himetric_per_px_y,
-        );
+        // Virtual-screen pixel coordinates for synthetic pointer injection (output-only
+        // HIMETRIC / Raw / historyCount fields are left zeroed so win32k fills them natively).
+        let (x, y) = compute_virtual_pixel(offset_x, offset_y, width, height, tx, ty);
 
         // Desktop coordinates for SetCursorPos (used when pointer is emulated as Mouse)
         let max_screen_x = (left + width as i32 - 1).max(left);
@@ -621,6 +891,10 @@ impl InputDevice for WindowsInput {
 
         match event.pointer_type {
             PointerType::Pen => {
+                // Refresh watchdog activity before any early return / stationary deduplication
+                // so frontend static-press heartbeats keep long-press Ink-to-Shape alive.
+                self.last_pen_activity = Some(Instant::now());
+
                 let has_primary = event.buttons.contains(Button::PRIMARY);
                 let has_secondary = event.buttons.contains(Button::SECONDARY);
                 let has_eraser = event.buttons.contains(Button::ERASER);
@@ -640,6 +914,14 @@ impl InputDevice for WindowsInput {
                     PointerEventType::CANCEL | PointerEventType::LEAVE | PointerEventType::OUT
                 );
 
+                if is_leave_event {
+                    if !self.pen_tracker.in_range && !self.pen_tracker.in_contact {
+                        return;
+                    }
+                    self.force_pen_leave(event.event_type == PointerEventType::CANCEL);
+                    return;
+                }
+
                 let mut pointer_flags: u32 = POINTER_FLAG_PRIMARY;
                 let mut button_change_type: u32 = POINTER_CHANGE_NONE;
 
@@ -647,147 +929,74 @@ impl InputDevice for WindowsInput {
                 let mapped_rotation = map_pen_rotation(event.twist, self.orientation);
                 let rotation_val = mapped_rotation.unwrap_or(0);
                 let tracked_rotation = mapped_rotation.map(|r| r as i32).unwrap_or(-1);
-                let mut pen_mask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+                let mut hover_pen_mask = PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
                 if mapped_rotation.is_some() {
-                    pen_mask |= PEN_MASK_ROTATION;
+                    hover_pen_mask |= PEN_MASK_ROTATION;
                 }
+                let contact_pen_mask = PEN_MASK_PRESSURE | hover_pen_mask;
 
                 // Windows Ink requires an out-of-range transition when flipping between pen nib
                 // and inverted eraser so apps (e.g. OneNote) immediately switch cursor/tool state.
-                if self.pen_tracker.in_range
-                    && !is_leave_event
-                    && self.pen_tracker.eraser_down != has_eraser
-                {
-                    let prev_x = if self.pen_tracker.has_last { self.pen_tracker.last_x } else { x };
-                    let prev_y = if self.pen_tracker.has_last { self.pen_tracker.last_y } else { y };
-                    let prev_hx = if self.pen_tracker.has_last { self.pen_tracker.last_himetric_x } else { hx };
-                    let prev_hy = if self.pen_tracker.has_last { self.pen_tracker.last_himetric_y } else { hy };
-                    let prev_pen_flags = compute_pen_flags(
-                        self.pen_tracker.barrel_down,
-                        self.pen_tracker.eraser_down,
-                        false,
+                if self.pen_tracker.in_range && self.pen_tracker.eraser_down != has_eraser {
+                    self.force_pen_leave(false);
+                }
+
+                // Always synthesize a single INRANGE hover entry frame when entering directly into
+                // contact from out-of-range so win32k / OneNote sees the strict state sequence:
+                // INRANGE -> DOWN -> UPDATE -> UP -> OUT_OF_RANGE (also prevents stray 1px eraser dots).
+                if !self.pen_tracker.in_range && is_contact_event {
+                    let pre_hover_flags = compute_pen_flags(has_secondary, has_eraser, false);
+                    let ok = self.inject_pen_frame_checked(
+                        x,
+                        y,
+                        POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+                        POINTER_CHANGE_NONE,
+                        pre_hover_flags,
+                        hover_pen_mask,
+                        0,
+                        rotation_val,
+                        tilt_x,
+                        tilt_y,
+                        MIN_TRANSITION_GAP_US,
                     );
-                    unsafe {
-                        if self.pen_tracker.in_contact {
-                            let btn_up = if self.pen_tracker.barrel_down {
-                                POINTER_CHANGE_SECONDBUTTON_UP
-                            } else {
-                                POINTER_CHANGE_FIRSTBUTTON_UP
-                            };
-                            inject_synthetic_pen_frame(
-                                self.pointer_device_handle,
-                                prev_x,
-                                prev_y,
-                                prev_hx,
-                                prev_hy,
-                                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
-                                btn_up,
-                                prev_pen_flags,
-                                pen_mask,
-                                0,
-                                rotation_val,
-                                tilt_x,
-                                tilt_y,
-                            );
-                        }
-                        inject_synthetic_pen_frame(
-                            self.pointer_device_handle,
-                            prev_x,
-                            prev_y,
-                            prev_hx,
-                            prev_hy,
-                            POINTER_FLAG_PRIMARY | POINTER_FLAG_UPDATE,
-                            POINTER_CHANGE_NONE,
-                            prev_pen_flags,
-                            pen_mask,
-                            0,
-                            rotation_val,
-                            tilt_x,
-                            tilt_y,
-                        );
+                    if ok {
+                        self.pen_tracker.in_range = true;
+                        self.pen_tracker.eraser_down = has_eraser;
+                        self.pen_tracker.last_x = x;
+                        self.pen_tracker.last_y = y;
+                    } else if self.consecutive_inject_failures >= MAX_CONSECUTIVE_INJECT_FAILURES {
+                        self.reset_pen_device();
+                        return;
                     }
-                    self.pen_tracker.in_range = false;
-                    self.pen_tracker.in_contact = false;
-                    self.pen_tracker.has_last = false;
                 }
 
-                // For non-hover tablets (e.g. iPad without Apple Pencil Hover), synthesize a
-                // single INRANGE + PEN_FLAG_INVERTED pre-hover frame before eraser DOWN so
-                // OneNote/Office never draws a stray 1px ink dot on the first contact frame.
-                if !self.pen_tracker.in_range && is_contact_event && has_eraser && !is_leave_event {
-                    let pre_hover_flags = compute_pen_flags(has_secondary, true, false);
-                    unsafe {
-                        inject_synthetic_pen_frame(
-                            self.pointer_device_handle,
-                            x,
-                            y,
-                            hx,
-                            hy,
-                            POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
-                            POINTER_CHANGE_NONE,
-                            pre_hover_flags,
-                            pen_mask,
-                            0,
-                            rotation_val,
-                            tilt_x,
-                            tilt_y,
-                        );
-                    }
-                    self.pen_tracker.in_range = true;
-                    self.pen_tracker.eraser_down = true;
-                }
+                let pen_flags: u32 = compute_pen_flags(has_secondary, has_eraser, is_contact_event);
 
-                let pen_flags: u32 = compute_pen_flags(
-                    has_secondary,
-                    has_eraser,
-                    is_contact_event && !is_leave_event,
-                );
+                let was_in_contact = self.pen_tracker.in_contact;
+                let mut next_in_contact = was_in_contact;
+                let next_in_range = true;
+                let mut frame_pen_mask = hover_pen_mask;
+                let mut frame_rotation = rotation_val;
+                let mut frame_tilt_x = tilt_x;
+                let mut frame_tilt_y = tilt_y;
 
-                if is_leave_event {
-                    // Pen completely leaves the tablet detection area
-                    if self.pen_tracker.in_contact {
-                        // Lift contact first
-                        let lift_flags = compute_pen_flags(
-                            self.pen_tracker.barrel_down,
-                            self.pen_tracker.eraser_down,
-                            false,
-                        );
-                        unsafe {
-                            inject_synthetic_pen_frame(
-                                self.pointer_device_handle,
-                                x,
-                                y,
-                                hx,
-                                hy,
-                                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
-                                POINTER_CHANGE_FIRSTBUTTON_UP,
-                                lift_flags,
-                                pen_mask,
-                                0,
-                                rotation_val,
-                                tilt_x,
-                                tilt_y,
-                            );
-                        }
-                    }
-
-                    // Send out of range update
-                    pointer_flags |= POINTER_FLAG_UPDATE; // no INRANGE
-                    self.pen_tracker.in_range = false;
-                    self.pen_tracker.in_contact = false;
-                    self.pen_tracker.barrel_down = false;
-                    self.pen_tracker.eraser_down = false;
-                } else if is_contact_event {
+                if is_contact_event {
                     // Contact down / drag
+                    frame_pen_mask = contact_pen_mask;
                     pointer_flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-                    if !self.pen_tracker.in_contact {
+                    pointer_flags |= if has_secondary {
+                        POINTER_FLAG_SECONDBUTTON
+                    } else {
+                        POINTER_FLAG_FIRSTBUTTON
+                    };
+                    if !was_in_contact {
                         pointer_flags |= POINTER_FLAG_DOWN;
                         button_change_type = if has_secondary {
                             POINTER_CHANGE_SECONDBUTTON_DOWN
                         } else {
                             POINTER_CHANGE_FIRSTBUTTON_DOWN
                         };
-                        self.pen_tracker.in_contact = true;
+                        next_in_contact = true;
                     } else {
                         pointer_flags |= POINTER_FLAG_UPDATE;
                         if has_secondary != self.pen_tracker.barrel_down {
@@ -798,51 +1007,45 @@ impl InputDevice for WindowsInput {
                             };
                         }
                     }
-                    self.pen_tracker.in_range = true;
                 } else {
                     // In-Range Hovering (no contact)
                     pointer_flags |= POINTER_FLAG_INRANGE;
-                    if self.pen_tracker.in_contact {
+                    if was_in_contact {
                         pointer_flags |= POINTER_FLAG_UP;
                         button_change_type = if self.pen_tracker.barrel_down {
                             POINTER_CHANGE_SECONDBUTTON_UP
                         } else {
                             POINTER_CHANGE_FIRSTBUTTON_UP
                         };
-                        self.pen_tracker.in_contact = false;
+                        next_in_contact = false;
+                        frame_pen_mask = PEN_MASK_NONE;
+                        frame_rotation = 0;
+                        frame_tilt_x = 0;
+                        frame_tilt_y = 0;
                     } else {
                         pointer_flags |= POINTER_FLAG_UPDATE;
                     }
-                    self.pen_tracker.in_range = true;
-                }
-
-                if !is_leave_event {
-                    self.pen_tracker.barrel_down = has_secondary;
-                    self.pen_tracker.eraser_down = has_eraser;
                 }
 
                 // Pressure is already mapped by the frontend curve (gamma + min_pressure);
                 // keep linear mapping here to avoid double-gamma distortion.
-                let pressure_val = if self.pen_tracker.in_contact {
+                let pressure_val = if next_in_contact {
                     let p = event.pressure.clamp(0.0, 1.0);
                     ((p * 1024.0).round() as u32).clamp(1, 1024)
                 } else {
                     0
                 };
 
-                // Deduplicate stationary UPDATE events with identical state (including sub-pixel HIMETRIC)
+                // Deduplicate stationary UPDATE events with identical state
                 let is_pure_update = button_change_type == POINTER_CHANGE_NONE
-                    && (pointer_flags & POINTER_FLAG_UPDATE) != 0
-                    && !is_leave_event;
+                    && (pointer_flags & POINTER_FLAG_UPDATE) != 0;
                 if is_pure_update
                     && self.pen_tracker.has_last
                     && self.pen_tracker.last_x == x
                     && self.pen_tracker.last_y == y
-                    && self.pen_tracker.last_himetric_x == hx
-                    && self.pen_tracker.last_himetric_y == hy
                     && self.pen_tracker.last_pressure == pressure_val
-                    && self.pen_tracker.last_tilt_x == tilt_x
-                    && self.pen_tracker.last_tilt_y == tilt_y
+                    && self.pen_tracker.last_tilt_x == frame_tilt_x
+                    && self.pen_tracker.last_tilt_y == frame_tilt_y
                     && self.pen_tracker.last_rotation == tracked_rotation
                     && self.pen_tracker.last_pointer_flags == pointer_flags
                     && self.pen_tracker.last_pen_flags == pen_flags
@@ -850,37 +1053,59 @@ impl InputDevice for WindowsInput {
                     return;
                 }
 
-                self.pen_tracker.has_last = !is_leave_event;
-                self.pen_tracker.last_x = x;
-                self.pen_tracker.last_y = y;
-                self.pen_tracker.last_himetric_x = hx;
-                self.pen_tracker.last_himetric_y = hy;
-                self.pen_tracker.last_pressure = pressure_val;
-                self.pen_tracker.last_tilt_x = tilt_x;
-                self.pen_tracker.last_tilt_y = tilt_y;
-                self.pen_tracker.last_rotation = tracked_rotation;
-                self.pen_tracker.last_pointer_flags = pointer_flags;
-                self.pen_tracker.last_pen_flags = pen_flags;
+                let min_gap_us = if button_change_type != POINTER_CHANGE_NONE {
+                    MIN_TRANSITION_GAP_US
+                } else {
+                    0
+                };
+                let ok = self.inject_pen_frame_checked(
+                    x,
+                    y,
+                    pointer_flags,
+                    button_change_type,
+                    pen_flags,
+                    frame_pen_mask,
+                    pressure_val,
+                    frame_rotation,
+                    frame_tilt_x,
+                    frame_tilt_y,
+                    min_gap_us,
+                );
 
-                unsafe {
-                    inject_synthetic_pen_frame(
-                        self.pointer_device_handle,
-                        x,
-                        y,
-                        hx,
-                        hy,
-                        pointer_flags,
-                        button_change_type,
-                        pen_flags,
-                        pen_mask,
-                        pressure_val,
-                        rotation_val,
-                        tilt_x,
-                        tilt_y,
-                    );
+                if ok {
+                    self.pen_tracker.in_contact = next_in_contact;
+                    self.pen_tracker.in_range = next_in_range;
+                    self.pen_tracker.barrel_down = has_secondary;
+                    self.pen_tracker.eraser_down = has_eraser;
+                    self.pen_tracker.has_last = true;
+                    self.pen_tracker.last_x = x;
+                    self.pen_tracker.last_y = y;
+                    self.pen_tracker.last_pressure = pressure_val;
+                    self.pen_tracker.last_tilt_x = frame_tilt_x;
+                    self.pen_tracker.last_tilt_y = frame_tilt_y;
+                    self.pen_tracker.last_rotation = tracked_rotation;
+                    self.pen_tracker.last_pointer_flags = pointer_flags;
+                    self.pen_tracker.last_pen_flags = pen_flags;
+                } else if was_in_contact && !is_contact_event {
+                    // Lift failed: force reset device handle so win32k never stays stuck INCONTACT
+                    self.reset_pen_device();
+                } else if self.consecutive_inject_failures >= MAX_CONSECUTIVE_INJECT_FAILURES {
+                    self.reset_pen_device();
                 }
             }
             PointerType::Touch => {
+                if self.touch_device_handle.is_null() {
+                    self.touch_device_handle = unsafe {
+                        CreateSyntheticPointerDevice(PT_TOUCH, 5, POINTER_FEEDBACK_INDIRECT)
+                    };
+                    if self.touch_device_handle.is_null() {
+                        if self.can_log_warn() {
+                            let err = std::io::Error::last_os_error();
+                            warn!("Failed to lazily create synthetic touch device: {err}");
+                        }
+                        return;
+                    }
+                }
                 let is_active = self.multitouch_map.contains_key(&event.pointer_id);
                 let has_contact = event.buttons.contains(Button::PRIMARY) || event.pressure > 0.0;
                 let mut should_remove = false;
@@ -944,10 +1169,10 @@ impl InputDevice for WindowsInput {
                     pointer_touch_info.pointerInfo.pointerFlags = pointer_flags;
                     pointer_touch_info.pointerInfo.pointerId = (event.pointer_id.abs() % 5) as u32;
                     pointer_touch_info.pointerInfo.ptPixelLocation = POINT { x, y };
-                    pointer_touch_info.pointerInfo.ptHimetricLocation = POINT { x: hx, y: hy };
-                    pointer_touch_info.pointerInfo.ptPixelLocationRaw = POINT { x, y };
-                    pointer_touch_info.pointerInfo.ptHimetricLocationRaw = POINT { x: hx, y: hy };
-                    pointer_touch_info.pointerInfo.historyCount = 1;
+                    pointer_touch_info.pointerInfo.ptHimetricLocation = POINT { x: 0, y: 0 };
+                    pointer_touch_info.pointerInfo.ptPixelLocationRaw = POINT { x: 0, y: 0 };
+                    pointer_touch_info.pointerInfo.ptHimetricLocationRaw = POINT { x: 0, y: 0 };
+                    pointer_touch_info.pointerInfo.historyCount = 0;
                     pointer_touch_info.touchFlags = TOUCH_FLAG_NONE;
                     pointer_touch_info.touchMask = TOUCH_MASK_PRESSURE;
                     pointer_touch_info.pressure = ((event.pressure.clamp(0.0, 1.0)) * 1024f64) as u32;
@@ -1016,7 +1241,7 @@ impl InputDevice for WindowsInput {
 
     fn send_keyboard_event(&mut self, event: &KeyboardEvent) {
         if matches!(event.event_type, KeyboardEventType::DOWN) {
-            self.exit_pen_hover_if_needed();
+            self.force_pen_leave(false);
         }
         if let Some((vk, extended)) = map_dom_code_to_vk(&event.code, event.location) {
             match event.event_type {
@@ -1078,13 +1303,32 @@ impl InputDevice for WindowsInput {
     }
 
     fn set_capturable(&mut self, capturable: Box<dyn Capturable>) {
-        let (hx_scale, hy_scale) = query_himetric_per_px(capturable.as_ref());
-        self.himetric_per_px_x = hx_scale;
-        self.himetric_per_px_y = hy_scale;
+        self.force_pen_leave(true);
+        self.release_all_touches();
         self.capturable = capturable.clone();
         self.autopilot_device.set_capturable(capturable);
         self.pen_tracker = PenStateTracker::default();
         self.multitouch_map.clear();
+    }
+
+    fn on_idle_tick(&mut self) {
+        let Some(last) = self.last_pen_activity else {
+            return;
+        };
+        let idle_for = last.elapsed();
+        match pen_idle_action(self.pen_tracker.in_range, self.pen_tracker.in_contact, idle_for) {
+            PenIdleAction::None => {}
+            PenIdleAction::ExitHover => {
+                self.force_pen_leave(false);
+            }
+            PenIdleAction::CancelContact => {
+                warn!(
+                    "Pen contact idle for {}ms with no heartbeat/UP; force-canceling synthetic pen",
+                    idle_for.as_millis()
+                );
+                self.force_pen_leave(true);
+            }
+        }
     }
 
     fn device_type(&self) -> InputDeviceType {
@@ -1115,16 +1359,13 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_pixel_and_himetric_subpixel() {
-        let scale = HIMETRIC_PER_INCH / 96.0;
-        // Two normalized X values that round to the exact same integer pixel (500)
-        let (x1, _y1, hx1, _hy1) =
-            compute_pixel_and_himetric(0, 0, 1920, 1080, 500.1 / 1919.0, 0.5, scale, scale);
-        let (x2, _y2, hx2, _hy2) =
-            compute_pixel_and_himetric(0, 0, 1920, 1080, 500.4 / 1919.0, 0.5, scale, scale);
-        assert_eq!(x1, 500);
-        assert_eq!(x2, 500);
-        assert!(hx2 > hx1, "expected distinct sub-pixel HIMETRIC coords: {hx1} vs {hx2}");
+    fn test_compute_virtual_pixel_clamping() {
+        let (x1, y1) = compute_virtual_pixel(100, 50, 1920, 1080, 0.0, 0.0);
+        assert_eq!((x1, y1), (100, 50));
+        let (x2, y2) = compute_virtual_pixel(100, 50, 1920, 1080, 1.0, 1.0);
+        assert_eq!((x2, y2), (2019, 1129));
+        let (x3, y3) = compute_virtual_pixel(0, 0, 2560, 1440, 0.5, 0.5);
+        assert_eq!((x3, y3), (1280, 720));
     }
 
     #[test]
@@ -1161,7 +1402,7 @@ mod tests {
     #[test]
     fn test_inject_synthetic_pen_eraser_lifecycle() {
         unsafe {
-            let handle = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+            let handle = CreateSyntheticPointerDevice(PT_PEN, 1, PEN_FEEDBACK_MODE);
             if handle.is_null() {
                 return;
             }
@@ -1171,22 +1412,18 @@ mod tests {
             let vtop = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vx = (cur.x - vleft).max(0);
             let vy = (cur.y - vtop).max(0);
-            let scale = HIMETRIC_PER_INCH / 96.0;
-            let hx = ((vx as f64) * scale).round() as i32;
-            let hy = ((vy as f64) * scale).round() as i32;
-            let mask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+            let hover_mask = PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+            let contact_mask = PEN_MASK_PRESSURE | hover_mask;
 
             // 1. Hover inverted (eraser)
             let ok_hover = inject_synthetic_pen_frame(
                 handle,
                 vx,
                 vy,
-                hx,
-                hy,
                 POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
                 POINTER_CHANGE_NONE,
                 compute_pen_flags(false, true, false),
-                mask,
+                hover_mask,
                 0,
                 0,
                 0,
@@ -1197,12 +1434,14 @@ mod tests {
                 handle,
                 vx,
                 vy,
-                hx,
-                hy,
-                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN,
+                POINTER_FLAG_PRIMARY
+                    | POINTER_FLAG_INRANGE
+                    | POINTER_FLAG_INCONTACT
+                    | POINTER_FLAG_FIRSTBUTTON
+                    | POINTER_FLAG_DOWN,
                 POINTER_CHANGE_FIRSTBUTTON_DOWN,
                 compute_pen_flags(false, true, true),
-                mask,
+                contact_mask,
                 512,
                 0,
                 0,
@@ -1213,12 +1452,10 @@ mod tests {
                 handle,
                 vx,
                 vy,
-                hx,
-                hy,
                 POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
                 POINTER_CHANGE_FIRSTBUTTON_UP,
                 compute_pen_flags(false, true, false),
-                mask,
+                PEN_MASK_NONE,
                 0,
                 0,
                 0,
@@ -1229,12 +1466,10 @@ mod tests {
                 handle,
                 vx,
                 vy,
-                hx,
-                hy,
-                POINTER_FLAG_PRIMARY | POINTER_FLAG_UPDATE,
+                POINTER_FLAG_UPDATE,
                 POINTER_CHANGE_NONE,
                 compute_pen_flags(false, true, false),
-                mask,
+                PEN_MASK_NONE,
                 0,
                 0,
                 0,
@@ -1274,9 +1509,37 @@ mod tests {
     }
 
     #[test]
-    fn test_inject_synthetic_pen_with_himetric() {
+    fn test_pen_idle_action_thresholds() {
+        assert_eq!(pen_idle_action(false, false, Duration::from_secs(5)), PenIdleAction::None);
+        assert_eq!(pen_idle_action(true, false, Duration::from_millis(1199)), PenIdleAction::None);
+        assert_eq!(
+            pen_idle_action(true, false, Duration::from_millis(1200)),
+            PenIdleAction::ExitHover
+        );
+        assert_eq!(
+            pen_idle_action(true, true, Duration::from_millis(1499)),
+            PenIdleAction::None
+        );
+        assert_eq!(
+            pen_idle_action(true, true, Duration::from_millis(1500)),
+            PenIdleAction::CancelContact
+        );
+    }
+
+    #[test]
+    fn test_update_adaptive_backoff() {
+        assert_eq!(update_adaptive_backoff(0, Duration::from_millis(1)), 0);
+        assert_eq!(update_adaptive_backoff(0, Duration::from_millis(15)), 8_000);
+        assert_eq!(update_adaptive_backoff(8_000, Duration::from_millis(10)), 8_000);
+        assert_eq!(update_adaptive_backoff(8_000, Duration::from_millis(40)), 16_000);
+        assert_eq!(update_adaptive_backoff(16_000, Duration::from_millis(1)), 14_000);
+        assert_eq!(update_adaptive_backoff(1_000, Duration::from_millis(1)), 0);
+    }
+
+    #[test]
+    fn test_inject_synthetic_pen_full_lifecycle() {
         unsafe {
-            let handle = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+            let handle = CreateSyntheticPointerDevice(PT_PEN, 1, PEN_FEEDBACK_MODE);
             if handle.is_null() {
                 return;
             }
@@ -1286,46 +1549,89 @@ mod tests {
             let vtop = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vx = (cur.x - vleft).max(0);
             let vy = (cur.y - vtop).max(0);
-            let scale = HIMETRIC_PER_INCH / 96.0;
-            let hx = ((vx as f64 + 0.25) * scale).round() as i32;
-            let hy = ((vy as f64 + 0.25) * scale).round() as i32;
+            let hover_mask = PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+            let contact_mask = PEN_MASK_PRESSURE | hover_mask;
+            let sleeper = HighResSleeper::new();
 
-            let mut info = POINTER_TYPE_INFO {
-                type_: PT_PEN,
-                u: std::mem::zeroed(),
-            };
-            *info.u.penInfo_mut() = POINTER_PEN_INFO {
-                pointerInfo: POINTER_INFO {
-                    pointerType: PT_PEN,
-                    pointerId: 0,
-                    frameId: 0,
-                    pointerFlags: POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
-                    sourceDevice: null_mut(),
-                    hwndTarget: null_mut(),
-                    ptPixelLocation: POINT { x: vx, y: vy },
-                    ptHimetricLocation: POINT { x: hx, y: hy },
-                    ptPixelLocationRaw: POINT { x: vx, y: vy },
-                    ptHimetricLocationRaw: POINT { x: hx, y: hy },
-                    dwTime: 0,
-                    historyCount: 1,
-                    InputData: 0,
-                    dwKeyStates: 0,
-                    PerformanceCount: 0,
-                    ButtonChangeType: POINTER_CHANGE_NONE,
-                },
-                penFlags: PEN_FLAG_NONE,
-                penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
-                pressure: 0,
-                rotation: 0,
-                tiltX: 0,
-                tiltY: 0,
-            };
-            let ok = InjectSyntheticPointerInput(handle, &info, 1);
-            // Leave range cleanly
-            info.u.penInfo_mut().pointerInfo.pointerFlags = POINTER_FLAG_PRIMARY | POINTER_FLAG_UPDATE;
-            InjectSyntheticPointerInput(handle, &info, 1);
+            // 1. Hover
+            let r_hover = inject_synthetic_pen_frame(
+                handle, vx, vy,
+                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+                POINTER_CHANGE_NONE, PEN_FLAG_NONE, hover_mask, 0, 0, 0, 0,
+            );
+            let e_hover = if r_hover == 0 { Some(std::io::Error::last_os_error()) } else { None };
+            sleeper.sleep_micros(2_000);
+
+            // 2. Down (with FIRSTBUTTON)
+            let r_down = inject_synthetic_pen_frame(
+                handle, vx, vy,
+                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_DOWN,
+                POINTER_CHANGE_FIRSTBUTTON_DOWN, PEN_FLAG_NONE, contact_mask, 300, 0, 0, 0,
+            );
+            let e_down = if r_down == 0 { Some(std::io::Error::last_os_error()) } else { None };
+            sleeper.sleep_micros(2_000);
+
+            // 3. Move
+            let r_move = inject_synthetic_pen_frame(
+                handle, vx + 1, vy + 1,
+                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_UPDATE,
+                POINTER_CHANGE_NONE, PEN_FLAG_NONE, contact_mask, 500, 0, 0, 0,
+            );
+            let e_move = if r_move == 0 { Some(std::io::Error::last_os_error()) } else { None };
+            sleeper.sleep_micros(2_000);
+
+            // 4. Barrel press while in contact
+            let r_barrel = inject_synthetic_pen_frame(
+                handle, vx + 1, vy + 1,
+                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_SECONDBUTTON | POINTER_FLAG_UPDATE,
+                POINTER_CHANGE_SECONDBUTTON_DOWN, PEN_FLAG_BARREL, contact_mask, 500, 0, 0, 0,
+            );
+            let e_barrel = if r_barrel == 0 { Some(std::io::Error::last_os_error()) } else { None };
+            sleeper.sleep_micros(2_000);
+
+            // 5. Up (barrel release, clean PEN_MASK_NONE)
+            let r_up = inject_synthetic_pen_frame(
+                handle, vx + 1, vy + 1,
+                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
+                POINTER_CHANGE_SECONDBUTTON_UP, PEN_FLAG_NONE, PEN_MASK_NONE, 0, 0, 0, 0,
+            );
+            let e_up = if r_up == 0 { Some(std::io::Error::last_os_error()) } else { None };
+            sleeper.sleep_micros(2_000);
+
+            // 6. Down -> Cancel
+            let r_down2 = inject_synthetic_pen_frame(
+                handle, vx, vy,
+                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON | POINTER_FLAG_DOWN,
+                POINTER_CHANGE_FIRSTBUTTON_DOWN, PEN_FLAG_NONE, contact_mask, 400, 0, 0, 0,
+            );
+            let e_down2 = if r_down2 == 0 { Some(std::io::Error::last_os_error()) } else { None };
+            sleeper.sleep_micros(2_000);
+
+            let r_cancel = inject_synthetic_pen_frame(
+                handle, vx, vy,
+                POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+                POINTER_CHANGE_FIRSTBUTTON_UP, PEN_FLAG_NONE, PEN_MASK_NONE, 0, 0, 0, 0,
+            );
+            let e_cancel = if r_cancel == 0 { Some(std::io::Error::last_os_error()) } else { None };
+            sleeper.sleep_micros(2_000);
+
+            // 7. Leave range (without POINTER_FLAG_PRIMARY, clean PEN_MASK_NONE)
+            let r_leave = inject_synthetic_pen_frame(
+                handle, vx, vy,
+                POINTER_FLAG_UPDATE,
+                POINTER_CHANGE_NONE, PEN_FLAG_NONE, PEN_MASK_NONE, 0, 0, 0, 0,
+            );
+            let e_leave = if r_leave == 0 { Some(std::io::Error::last_os_error()) } else { None };
+
             DestroySyntheticPointerDevice(handle);
-            assert_ne!(ok, 0, "InjectSyntheticPointerInput failed with non-zero ptHimetricLocation");
+            assert_ne!(r_hover, 0, "hover failed: {e_hover:?}");
+            assert_ne!(r_down, 0, "down failed: {e_down:?}");
+            assert_ne!(r_move, 0, "move failed: {e_move:?}");
+            assert_ne!(r_barrel, 0, "barrel failed: {e_barrel:?}");
+            assert_ne!(r_up, 0, "up failed: {e_up:?}");
+            assert_ne!(r_down2, 0, "down2 failed: {e_down2:?}");
+            assert_ne!(r_cancel, 0, "cancel failed: {e_cancel:?}");
+            assert_ne!(r_leave, 0, "leave failed: {e_leave:?}");
         }
     }
 }

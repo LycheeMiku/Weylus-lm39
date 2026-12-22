@@ -1314,6 +1314,9 @@ class PointerHandler {
     txBuf: ArrayBuffer;
     txView: DataView;
     txViews: Uint8Array<ArrayBuffer>[] = [];
+    hbBuf: ArrayBuffer;
+    hbView: DataView;
+    hbBytes: Uint8Array<ArrayBuffer>;
     singleEventArr: PointerEvent[] = [null as any];
     lastHoverSentMs: number = 0;
     pendingHoverEvent: PointerEvent | null = null;
@@ -1321,6 +1324,13 @@ class PointerHandler {
     onHoverFlush: () => void;
     isDrawingUi: boolean = false;
     activeContactPointerId: number | null = null;
+    activeContactPointerType: string = "pen";
+    activeContactNormX: number = 0.5;
+    activeContactNormY: number = 0.5;
+    activeContactButtons: number = 1;
+    activeContactPressure: number = 0.1;
+    lastContactSendWallMs: number = 0;
+    contactHeartbeatTimer: any = null;
     softEraser: boolean = false;
     lastContactSentTs: number = 0;
     lastSentType: number = -1;
@@ -1341,6 +1351,9 @@ class PointerHandler {
         this.txBuf = new ArrayBuffer(32 * BINARY_EVENT_BYTES);
         this.txView = new DataView(this.txBuf);
         this.rebuildTxViews(32);
+        this.hbBuf = new ArrayBuffer(BINARY_EVENT_BYTES);
+        this.hbView = new DataView(this.hbBuf);
+        this.hbBytes = new Uint8Array(this.hbBuf, 0, BINARY_EVENT_BYTES);
 
         this.onHoverFlush = () => {
             this.hoverFlushTimer = null;
@@ -1361,18 +1374,21 @@ class PointerHandler {
         this.canvas.ontouchmove = (e) => e.preventDefault();
         this.canvas.oncontextmenu = (e) => e.preventDefault();
 
-        // Guard against stuck body.drawing if pointerup/cancel fires outside #tablet_canvas
+        // Guard against stuck contact/body.drawing if pointerup/cancel fires outside #tablet_canvas
         const clearDrawingIfStuck = (e: Event) => {
-            if (!this.isDrawingUi) return;
-            if (e instanceof PointerEvent) {
-                if (this.activeContactPointerId === null || e.pointerId === this.activeContactPointerId) {
-                    this.activeContactPointerId = null;
-                    this.setDrawingUi(false);
+            if (this.activeContactPointerId !== null) {
+                if (e instanceof PointerEvent) {
+                    if (e.pointerId === this.activeContactPointerId) {
+                        let evType = e.type === "pointerup" ? PointerEventCode.UP : PointerEventCode.CANCEL;
+                        this.releaseActiveContact(evType);
+                    }
+                } else {
+                    this.releaseActiveContact(PointerEventCode.CANCEL);
                 }
-            } else {
-                this.activeContactPointerId = null;
-                this.setDrawingUi(false);
+                return;
             }
+            if (!this.isDrawingUi) return;
+            this.setDrawingUi(false);
         };
         window.addEventListener("pointerup", clearDrawingIfStuck, { passive: true });
         window.addEventListener("pointercancel", clearDrawingIfStuck, { passive: true });
@@ -1401,6 +1417,80 @@ class PointerHandler {
         if (this.isDrawingUi !== drawing) {
             this.isDrawingUi = drawing;
             document.body.classList.toggle("drawing", drawing);
+        }
+    }
+
+    sendSyntheticContactFrame(evTypeByte: number, buttonsByte: number, pressure: number) {
+        if (this.activeContactPointerId === null) return;
+        if (!this.webSocket || this.webSocket.readyState !== WebSocket.OPEN) return;
+        let qx = Math.max(0, Math.min(65535, Math.round(this.activeContactNormX * 65535)));
+        let qy = Math.max(0, Math.min(65535, Math.round(this.activeContactNormY * 65535)));
+        let qp = Math.max(0, Math.min(65535, Math.round(Math.max(0, Math.min(1, pressure)) * 65535)));
+        let v = this.hbView;
+        v.setUint8(0, evTypeByte);
+        v.setUint8(1, pointerTypeToByte(this.activeContactPointerType));
+        v.setUint16(2, this.activeContactPointerId & 0xFFFF, true);
+        v.setUint8(4, buttonsByte & 0xFF);
+        v.setUint8(5, (buttonsByte & 1) ? (1 | (buttonsByte & 32)) : 0);
+        v.setUint16(6, qx, true);
+        v.setUint16(8, qy, true);
+        v.setUint16(10, qp, true);
+        v.setInt8(12, 0);
+        v.setInt8(13, 0);
+        v.setUint16(14, TWIST_DISABLED, true);
+        v.setUint32(16, Math.round(performance.now()) & 0xFFFFFFFF, true);
+        this.webSocket.send(this.hbBytes);
+    }
+
+    releaseActiveContact(evTypeByte: number) {
+        let id = this.activeContactPointerId;
+        if (id === null) {
+            this.stopContactHeartbeat();
+            this.setDrawingUi(false);
+            return;
+        }
+        let releaseButtons = (this.softEraser && this.activeContactPointerType === "pen") ? 32 : 0;
+        this.sendSyntheticContactFrame(evTypeByte, releaseButtons, 0);
+        if (tabletEngine) {
+            tabletEngine.endStroke(id);
+        }
+        try {
+            if (this.canvas.hasPointerCapture && this.canvas.hasPointerCapture(id)) {
+                this.canvas.releasePointerCapture(id);
+            }
+        } catch (_) {}
+        this.activeContactPointerId = null;
+        this.lastContactSendWallMs = 0;
+        this.stopContactHeartbeat();
+        this.setDrawingUi(false);
+    }
+
+    startContactHeartbeat() {
+        if (this.contactHeartbeatTimer !== null) return;
+        this.contactHeartbeatTimer = setInterval(() => {
+            if (this.activeContactPointerId === null) {
+                this.stopContactHeartbeat();
+                return;
+            }
+            if (!this.webSocket || this.webSocket.readyState !== WebSocket.OPEN) {
+                return;
+            }
+            let now = performance.now();
+            if (now - this.lastContactSendWallMs >= 380) {
+                this.sendSyntheticContactFrame(
+                    PointerEventCode.MOVE,
+                    this.activeContactButtons,
+                    this.activeContactPressure
+                );
+                this.lastContactSendWallMs = now;
+            }
+        }, 400);
+    }
+
+    stopContactHeartbeat() {
+        if (this.contactHeartbeatTimer !== null) {
+            clearInterval(this.contactHeartbeatTimer);
+            this.contactHeartbeatTimer = null;
         }
     }
 
@@ -1440,6 +1530,18 @@ class PointerHandler {
             return;
         }
 
+        if (evTypeByte === PointerEventCode.DOWN) {
+            try {
+                this.canvas.setPointerCapture(event.pointerId);
+            } catch (_) {}
+        } else if (evTypeByte === PointerEventCode.UP || evTypeByte === PointerEventCode.CANCEL) {
+            try {
+                if (this.canvas.hasPointerCapture && this.canvas.hasPointerCapture(event.pointerId)) {
+                    this.canvas.releasePointerCapture(event.pointerId);
+                }
+            } catch (_) {}
+        }
+
         let isMove = evTypeByte === PointerEventCode.MOVE;
         let nowMs = performance.now();
         let isPureHoverMove =
@@ -1452,6 +1554,7 @@ class PointerHandler {
         if (isPureHoverMove) {
             if (this.isDrawingUi) {
                 this.activeContactPointerId = null;
+                this.stopContactHeartbeat();
                 this.setDrawingUi(false);
             }
             // Suppress hover frames while an Office KeyTip sequence (e.g. Alt -> D -> L) is running
@@ -1549,8 +1652,15 @@ class PointerHandler {
                 let drawingNow = isContact && !isLeave && evTypeByte !== PointerEventCode.UP;
                 if (drawingNow) {
                     this.activeContactPointerId = ev.pointerId;
+                    this.activeContactPointerType = evPointerType;
+                    this.activeContactNormX = normX;
+                    this.activeContactNormY = normY;
+                    this.activeContactButtons = evButtons & 0xFF;
+                    this.activeContactPressure = pressure;
+                    this.startContactHeartbeat();
                 } else if (this.activeContactPointerId === ev.pointerId || evTypeByte === PointerEventCode.UP || isLeave) {
                     this.activeContactPointerId = null;
+                    this.stopContactHeartbeat();
                 }
                 this.setDrawingUi(drawingNow);
             }
@@ -1693,6 +1803,9 @@ class PointerHandler {
         if (written > 0 && this.webSocket.readyState === WebSocket.OPEN) {
             if (isPureHoverMove) {
                 this.lastHoverSentMs = nowMs;
+            }
+            if (this.activeContactPointerId !== null) {
+                this.lastContactSendWallMs = nowMs;
             }
             if (debugActive) {
                 if (this.rateWindowStartMs === 0) {
@@ -2846,6 +2959,8 @@ function init() {
     ws.onclose = () => {
         activeWs = null;
         if (pointerHandler) {
+            pointerHandler.stopContactHeartbeat();
+            pointerHandler.activeContactPointerId = null;
             pointerHandler.setDrawingUi(false);
         }
         if (shortcutManager) {
@@ -2873,6 +2988,9 @@ function init() {
 
 document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
+        if (pointerHandler && pointerHandler.activeContactPointerId !== null) {
+            pointerHandler.releaseActiveContact(PointerEventCode.CANCEL);
+        }
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;

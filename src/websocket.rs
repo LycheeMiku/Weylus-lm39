@@ -90,6 +90,11 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                         MessageInbound::PauseVideo
                         | MessageInbound::ResumeVideo
                         | MessageInbound::RestartVideo => {}
+                        MessageInbound::IdleTick => {
+                            if let Some(i) = self.input_device.as_mut() {
+                                i.on_idle_tick();
+                            }
+                        }
                         MessageInbound::ChooseCustomInputAreas => {
                             let (sender, receiver) = std::sync::mpsc::channel();
                             crate::gui::get_input_area(self.config.no_gui, sender);
@@ -294,7 +299,7 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
     }
 }
 
-struct HighResSleeper {
+pub(crate) struct HighResSleeper {
     #[cfg(windows)]
     handle: winapi::um::winnt::HANDLE,
 }
@@ -303,7 +308,7 @@ struct HighResSleeper {
 unsafe impl Send for HighResSleeper {}
 
 impl HighResSleeper {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         #[cfg(windows)]
         {
             const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: winapi::shared::minwindef::DWORD = 0x0000_0002;
@@ -323,7 +328,7 @@ impl HighResSleeper {
         }
     }
 
-    fn sleep_micros(&self, micros: u64) {
+    pub(crate) fn sleep_micros(&self, micros: u64) {
         if micros < 300 {
             return;
         }
@@ -332,7 +337,7 @@ impl HighResSleeper {
             if !self.handle.is_null() {
                 unsafe {
                     let mut due_time: winapi::um::winnt::LARGE_INTEGER = std::mem::zeroed();
-                    *due_time.QuadPart_mut() = -((micros.min(5_000) as i64) * 10);
+                    *due_time.QuadPart_mut() = -((micros.min(20_000) as i64) * 10);
                     if winapi::um::synchapi::SetWaitableTimer(
                         self.handle,
                         &due_time,
@@ -342,16 +347,17 @@ impl HighResSleeper {
                         0,
                     ) != 0
                     {
-                        winapi::um::synchapi::WaitForSingleObject(self.handle, 10);
+                        winapi::um::synchapi::WaitForSingleObject(self.handle, 25);
                         return;
                     }
                 }
             }
             // Do not fallback to std::thread::sleep (15.6ms granularity on Windows)
+            std::thread::yield_now();
             return;
         }
         #[cfg(not(windows))]
-        std::thread::sleep(Duration::from_micros(micros.min(5_000)));
+        std::thread::sleep(Duration::from_micros(micros.min(20_000)));
     }
 }
 
@@ -377,7 +383,7 @@ pub struct WsWeylusReceiver {
     recv: tokio::sync::mpsc::Receiver<MessageInbound>,
     pending: VecDeque<MessageInbound>,
     sleeper: HighResSleeper,
-    last_contact_inject: Option<Instant>,
+    last_pointer_inject: Option<Instant>,
     last_contact_recv: Option<Instant>,
     last_jitter_log: Option<Instant>,
 }
@@ -388,13 +394,18 @@ impl WsWeylusReceiver {
             recv,
             pending: VecDeque::with_capacity(64),
             sleeper: HighResSleeper::new(),
-            last_contact_inject: None,
+            last_pointer_inject: None,
             last_contact_recv: None,
             last_jitter_log: None,
         }
     }
 
     fn coalesce_pending(pending: &mut VecDeque<MessageInbound>) {
+        // 0. Drop stale leading IdleTick whenever a newer event or tick is already queued.
+        while pending.len() >= 2 && matches!(pending.front(), Some(MessageInbound::IdleTick)) {
+            pending.pop_front();
+        }
+
         // 1. Always jump to the latest hover position when multiple hover moves are queued.
         while pending.len() >= 2 {
             let should_drop_front = match (&pending[0], &pending[1]) {
@@ -413,16 +424,15 @@ impl WsWeylusReceiver {
             }
         }
 
-        // 2. Only during a large backlog (>16 events after a network stall), drop
-        //    tiny sub-2px intermediate MOVE points so Windows catches up without choking.
-        while pending.len() > 16 {
+        // 2. Moderate backlog (>8 events): drop tiny sub-4px intermediate MOVE points.
+        while pending.len() > 8 {
             let should_drop_front = match (&pending[0], &pending[1]) {
                 (MessageInbound::PointerEvent(a), MessageInbound::PointerEvent(b)) => {
                     a.event_type == PointerEventType::MOVE
                         && b.event_type == PointerEventType::MOVE
                         && a.pointer_type == b.pointer_type
                         && a.buttons == b.buttons
-                        && ((a.x - b.x).abs() + (a.y - b.y).abs()) < 0.002
+                        && ((a.x - b.x).abs() + (a.y - b.y).abs()) < 0.004
                 }
                 _ => false,
             };
@@ -430,6 +440,28 @@ impl WsWeylusReceiver {
                 pending.pop_front();
             } else {
                 break;
+            }
+        }
+
+        // 3. Heavy backlog (>20 events): aggressively collapse consecutive same-state MOVE
+        //    events at the front until bounded to <= 12 events, without ever dropping
+        //    DOWN/UP/CANCEL/LEAVE/ENTER/OVER, button changes, keyboard, wheel, or config.
+        if pending.len() > 20 {
+            while pending.len() > 12 {
+                let should_drop_front = match (&pending[0], &pending[1]) {
+                    (MessageInbound::PointerEvent(a), MessageInbound::PointerEvent(b)) => {
+                        a.event_type == PointerEventType::MOVE
+                            && b.event_type == PointerEventType::MOVE
+                            && a.pointer_type == b.pointer_type
+                            && a.buttons == b.buttons
+                    }
+                    _ => false,
+                };
+                if should_drop_front {
+                    pending.pop_front();
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -449,10 +481,13 @@ impl Iterator for WsWeylusReceiver {
             self.pending.push_back(msg);
         }
 
-        if was_empty && self.pending.len() >= 1 {
+        Self::coalesce_pending(&mut self.pending);
+        let msg = self.pending.pop_front()?;
+
+        if let MessageInbound::PointerEvent(ref ev) = msg {
             let now = Instant::now();
-            if let Some(MessageInbound::PointerEvent(ev)) = self.pending.front() {
-                if ev.event_type == PointerEventType::MOVE && !is_hover_move(ev) {
+            if ev.event_type == PointerEventType::MOVE && !is_hover_move(ev) {
+                if was_empty {
                     if let Some(prev) = self.last_contact_recv {
                         let gap_ms = now.duration_since(prev).as_millis();
                         if gap_ms >= 50 {
@@ -463,48 +498,50 @@ impl Iterator for WsWeylusReceiver {
                                 debug!(
                                     "Network arrival gap during stroke: {}ms (burst {} events)",
                                     gap_ms,
-                                    self.pending.len()
+                                    self.pending.len() + 1
                                 );
                                 self.last_jitter_log = Some(now);
                             }
                         }
                     }
-                    self.last_contact_recv = Some(now);
-                } else if ev.event_type == PointerEventType::DOWN {
-                    self.last_contact_recv = Some(now);
-                } else if matches!(
-                    ev.event_type,
-                    PointerEventType::UP | PointerEventType::CANCEL | PointerEventType::LEAVE
-                ) {
-                    self.last_contact_recv = None;
                 }
-            }
-        }
-
-        Self::coalesce_pending(&mut self.pending);
-        let msg = self.pending.pop_front()?;
-
-        if let MessageInbound::PointerEvent(ref ev) = msg {
-            if ev.event_type == PointerEventType::MOVE && !is_hover_move(ev) {
-                // Bounded 1.5ms sub-frame spacing (~600Hz ceiling, >2x faster than 240Hz)
-                // ONLY when multiple points arrived together and no large backlog exists,
-                // so Windows gets distinct GetTickCount() timestamps without ever lagging.
-                if self.pending.len() <= 6 {
-                    if let Some(prev) = self.last_contact_inject {
-                        let elapsed_us = Instant::now().duration_since(prev).as_micros() as u64;
-                        if elapsed_us < 1_500 {
-                            self.sleeper.sleep_micros(1_500 - elapsed_us);
-                        }
-                    }
-                }
-                self.last_contact_inject = Some(Instant::now());
+                self.last_contact_recv = Some(now);
             } else if ev.event_type == PointerEventType::DOWN {
-                self.last_contact_inject = Some(Instant::now());
+                self.last_contact_recv = Some(now);
             } else if matches!(
                 ev.event_type,
-                PointerEventType::UP | PointerEventType::CANCEL | PointerEventType::LEAVE
+                PointerEventType::UP
+                    | PointerEventType::CANCEL
+                    | PointerEventType::LEAVE
+                    | PointerEventType::OUT
             ) {
-                self.last_contact_inject = None;
+                self.last_contact_recv = None;
+            }
+
+            if ev.event_type == PointerEventType::MOVE {
+                // Always-on 6.0ms spacing (~166Hz ceiling, comfortably above 120Hz displays)
+                // even during backlogs so we never flood win32k/OneNote at high frequency.
+                const MIN_MOVE_INTERVAL_US: u64 = 6_000;
+                if let Some(prev) = self.last_pointer_inject {
+                    let elapsed_us = now.duration_since(prev).as_micros() as u64;
+                    if elapsed_us < MIN_MOVE_INTERVAL_US {
+                        self.sleeper.sleep_micros(MIN_MOVE_INTERVAL_US - elapsed_us);
+                    }
+                }
+                self.last_pointer_inject = Some(Instant::now());
+            } else if matches!(
+                ev.event_type,
+                PointerEventType::DOWN
+                    | PointerEventType::UP
+                    | PointerEventType::ENTER
+                    | PointerEventType::OVER
+            ) {
+                self.last_pointer_inject = Some(now);
+            } else if matches!(
+                ev.event_type,
+                PointerEventType::CANCEL | PointerEventType::LEAVE | PointerEventType::OUT
+            ) {
+                self.last_pointer_inject = None;
             }
         }
 
@@ -607,8 +644,47 @@ pub fn weylus_websocket_channel(
     let (sender_inbound, receiver_inbound) = channel::<MessageInbound>(512);
     let (sender_outbound, mut receiver_outbound) = channel::<WsMessage>(512);
 
+    // Separate idle-watchdog task (avoids polling FragmentCollectorRead::read_frame inside a
+    // timer select! which is not cancellation-safe, and holds only a WeakSender so it never
+    // keeps receiver_inbound open after the websocket reader exits).
+    let weak_inbound = sender_inbound.downgrade();
+    let watchdog_notify = Arc::new(tokio::sync::Notify::new());
+    let (rx_closed_tx, mut rx_closed_rx) = tokio::sync::oneshot::channel::<()>();
+
+    {
+        let watchdog_notify = watchdog_notify.clone();
+        tokio::spawn(async move {
+            let mut ticks_left: u8 = 0;
+            loop {
+                if ticks_left == 0 {
+                    tokio::select! {
+                        _ = watchdog_notify.notified() => {
+                            ticks_left = 8;
+                        }
+                        _ = &mut rx_closed_rx => break,
+                    }
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            let Some(tx) = weak_inbound.upgrade() else {
+                                break;
+                            };
+                            let _ = tx.try_send(MessageInbound::IdleTick);
+                            ticks_left -= 1;
+                        }
+                        _ = watchdog_notify.notified() => {
+                            ticks_left = 8;
+                        }
+                        _ = &mut rx_closed_rx => break,
+                    }
+                }
+            }
+        });
+    }
+
     {
         let sender_outbound = sender_outbound.clone();
+        let watchdog_notify = watchdog_notify.clone();
         tokio::spawn(async move {
             let mut send_fn = |frame| async {
                 if let Err(err) = sender_outbound.send(WsMessage::Frame(frame)).await {
@@ -634,8 +710,11 @@ pub fn weylus_websocket_channel(
                     OpCode::Close => break,
                     OpCode::Text => match serde_json::from_slice(&frame.payload) {
                         Ok(msg) => {
+                            let is_pointer = matches!(msg, MessageInbound::PointerEvent(_));
                             if let Err(err) = sender_inbound.send(msg).await {
                                 warn!("Failed to forward inbound message to WeylusClientHandler: {err}.");
+                            } else if is_pointer {
+                                watchdog_notify.notify_one();
                             }
                         }
                         Err(err) => warn!("Failed to parse message: {err}"),
@@ -643,12 +722,17 @@ pub fn weylus_websocket_channel(
                     OpCode::Binary => {
                         let payload = &frame.payload;
                         if payload.len() % BINARY_POINTER_EVENT_SIZE == 0 && !payload.is_empty() {
+                            let mut sent_any = false;
                             for chunk in payload.chunks_exact(BINARY_POINTER_EVENT_SIZE) {
                                 let event = decode_binary_pointer_event(chunk);
                                 if let Err(err) = sender_inbound.send(MessageInbound::PointerEvent(event)).await {
                                     warn!("Failed to forward binary pointer event to WeylusClientHandler: {err}.");
                                     break;
                                 }
+                                sent_any = true;
+                            }
+                            if sent_any {
+                                watchdog_notify.notify_one();
                             }
                         } else {
                             warn!("Received binary frame with unexpected length: {}", payload.len());
@@ -657,6 +741,8 @@ pub fn weylus_websocket_channel(
                     _ => {}
                 }
             }
+            drop(sender_inbound);
+            let _ = rx_closed_tx.send(());
         });
     }
 
@@ -860,6 +946,62 @@ mod tests {
                 assert!((ev.x - 0.3).abs() < 1e-6);
             }
             _ => panic!("expected eraser hover pointer event"),
+        }
+    }
+
+    #[test]
+    fn test_coalesce_pending_heavy_contact_burst_preserves_up() {
+        let mut q = VecDeque::new();
+        for i in 0..30 {
+            q.push_back(MessageInbound::PointerEvent(make_pen_event(
+                PointerEventType::MOVE,
+                Button::PRIMARY,
+                0.5,
+                (i as f64) * 0.02,
+                1000 + (i as u64) * 4,
+            )));
+        }
+        q.push_back(MessageInbound::PointerEvent(make_pen_event(
+            PointerEventType::UP,
+            Button::NONE,
+            0.0,
+            0.6,
+            1200,
+        )));
+
+        WsWeylusReceiver::coalesce_pending(&mut q);
+        assert!(q.len() <= 12, "expected heavy burst bounded to <= 12, got {}", q.len());
+        match q.back() {
+            Some(MessageInbound::PointerEvent(ev)) => assert_eq!(ev.event_type, PointerEventType::UP),
+            _ => panic!("expected UP event preserved at back"),
+        }
+        match q.front() {
+            Some(MessageInbound::PointerEvent(ev)) => {
+                assert_eq!(ev.event_type, PointerEventType::MOVE);
+                assert_eq!(ev.buttons, Button::PRIMARY);
+            }
+            _ => panic!("expected contact MOVE at front"),
+        }
+    }
+
+    #[test]
+    fn test_coalesce_pending_drops_stale_leading_idle_tick() {
+        let mut q = VecDeque::new();
+        q.push_back(MessageInbound::IdleTick);
+        q.push_back(MessageInbound::IdleTick);
+        q.push_back(MessageInbound::PointerEvent(make_pen_event(
+            PointerEventType::DOWN,
+            Button::PRIMARY,
+            0.3,
+            0.2,
+            1000,
+        )));
+
+        WsWeylusReceiver::coalesce_pending(&mut q);
+        assert_eq!(q.len(), 1);
+        match &q[0] {
+            MessageInbound::PointerEvent(ev) => assert_eq!(ev.event_type, PointerEventType::DOWN),
+            _ => panic!("expected DOWN event after dropping stale ticks"),
         }
     }
 }
