@@ -126,8 +126,8 @@
                 </label>
                 <label for="contact_rate">Writing Rate:
                     <select id="contact_rate">
+                        <option value="120" selected>120 Hz (Recommended)</option>
                         <option value="0">Native (Full 240 Hz)</option>
-                        <option value="120">120 Hz</option>
                         <option value="60">60 Hz</option>
                     </select>
                 </label>
@@ -168,6 +168,22 @@
                 <label>Min Pressure:
                     <input type="range" id="min_pressure" min="0" max="0.3" step="0.01" value="0" />
                 </label>
+            </section>
+            <h3>Stroke Smoothing</h3>
+            <section>
+                <label for="stroke_smoothing_preset">Preset:
+                    <select id="stroke_smoothing_preset">
+                        <option value="off">Off (Raw)</option>
+                        <option value="light">Light (25%)</option>
+                        <option value="balanced" selected>Balanced - OneNote (45%)</option>
+                        <option value="strong">Strong / Calligraphy (75%)</option>
+                        <option value="custom">Custom</option>
+                    </select>
+                </label>
+                <label>Smoothing Strength: <output id="stroke_smooth_out">45%</output>
+                    <input type="range" id="stroke_smoothing" min="0" max="1" step="0.05" value="0.45" />
+                </label>
+                <label><input type="checkbox" id="anti_staircase" checked /> <span>Anti-Staircase Filter (OneNote)</span></label>
             </section>
             <h3>Rotation &amp; Tilt</h3>
             <section>

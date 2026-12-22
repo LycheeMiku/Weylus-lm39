@@ -8,6 +8,14 @@ fn default_pressure_sensitivity() -> f64 {
     1.0
 }
 
+fn default_stroke_smoothing() -> f64 {
+    0.45
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ClientConfiguration {
     #[cfg(target_os = "linux")]
@@ -35,6 +43,10 @@ pub struct ClientConfiguration {
     pub pressure_curve: String,
     #[serde(default = "default_pressure_sensitivity")]
     pub pressure_sensitivity: f64,
+    #[serde(default = "default_stroke_smoothing")]
+    pub stroke_smoothing: f64,
+    #[serde(default = "default_true")]
+    pub anti_staircase: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

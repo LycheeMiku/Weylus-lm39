@@ -264,7 +264,13 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                     }
                 } else if let Some(d) = self.input_device.as_mut() {
                     d.set_capturable(capturable.clone());
-                    d.update_tablet_config(config.stylus_only, config.orientation, config.pressure_sensitivity);
+                    d.update_tablet_config(
+                        config.stylus_only,
+                        config.orientation,
+                        config.pressure_sensitivity,
+                        config.stroke_smoothing,
+                        config.anti_staircase,
+                    );
                 }
             } else if self.input_device.as_ref().map_or(true, |d| {
                 d.device_type() != InputDeviceType::AutoPilotDevice
@@ -274,7 +280,13 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
                 ));
             } else if let Some(d) = self.input_device.as_mut() {
                 d.set_capturable(capturable.clone());
-                d.update_tablet_config(config.stylus_only, config.orientation, config.pressure_sensitivity);
+                d.update_tablet_config(
+                    config.stylus_only,
+                    config.orientation,
+                    config.pressure_sensitivity,
+                    config.stroke_smoothing,
+                    config.anti_staircase,
+                );
             }
 
             #[cfg(target_os = "macos")]
@@ -291,11 +303,23 @@ impl<S, R, FnUInput> WeylusClientHandler<S, R, FnUInput> {
             #[cfg(target_os = "windows")]
             if self.input_device.is_none() {
                 let mut dev = crate::input::autopilot_device_win::WindowsInput::new(capturable.clone());
-                dev.update_tablet_config(config.stylus_only, config.orientation, config.pressure_sensitivity);
+                dev.update_tablet_config(
+                    config.stylus_only,
+                    config.orientation,
+                    config.pressure_sensitivity,
+                    config.stroke_smoothing,
+                    config.anti_staircase,
+                );
                 self.input_device = Some(Box::new(dev));
             } else if let Some(d) = self.input_device.as_mut() {
                 d.set_capturable(capturable.clone());
-                d.update_tablet_config(config.stylus_only, config.orientation, config.pressure_sensitivity);
+                d.update_tablet_config(
+                    config.stylus_only,
+                    config.orientation,
+                    config.pressure_sensitivity,
+                    config.stroke_smoothing,
+                    config.anti_staircase,
+                );
             }
 
             // Pure graphics tablet mode: confirm config immediately without spawning any video thread
@@ -1020,44 +1044,112 @@ impl WsWeylusReceiver {
             }
         }
 
-        // 2. Moderate backlog (>8 events): drop tiny sub-4px intermediate MOVE points.
-        while pending.len() > 8 {
-            let should_drop_front = match (&pending[0], &pending[1]) {
-                (MessageInbound::PointerEvent(a), MessageInbound::PointerEvent(b)) => {
-                    a.event_type == PointerEventType::MOVE
-                        && b.event_type == PointerEventType::MOVE
-                        && a.pointer_type == b.pointer_type
-                        && a.buttons == b.buttons
-                        && ((a.x - b.x).abs() + (a.y - b.y).abs()) < 0.004
-                }
-                _ => false,
-            };
-            if should_drop_front {
-                pending.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        // 3. Heavy backlog (>20 events): aggressively collapse consecutive same-state MOVE
-        //    events at the front until bounded to <= 12 events, without ever dropping
-        //    DOWN/UP/CANCEL/LEAVE/ENTER/OVER, button changes, keyboard, wheel, or config.
-        if pending.len() > 20 {
-            while pending.len() > 12 {
-                let should_drop_front = match (&pending[0], &pending[1]) {
-                    (MessageInbound::PointerEvent(a), MessageInbound::PointerEvent(b)) => {
-                        a.event_type == PointerEventType::MOVE
-                            && b.event_type == PointerEventType::MOVE
-                            && a.pointer_type == b.pointer_type
-                            && a.buttons == b.buttons
+        // 2. Curve-preserving compression on the leading contiguous run of same-state
+        //    non-hover contact MOVE events. Never drops DOWN/UP/CANCEL/LEAVE/ENTER/OVER,
+        //    hover moves, button/pointer-type changes, keyboard, wheel, config, or IdleTick.
+        let run_len = match pending.front() {
+            Some(MessageInbound::PointerEvent(first))
+                if first.event_type == PointerEventType::MOVE && !is_hover_move(first) =>
+            {
+                let p_type = first.pointer_type;
+                let buttons = first.buttons;
+                let mut len = 1;
+                while len < pending.len() {
+                    match &pending[len] {
+                        MessageInbound::PointerEvent(ev)
+                            if ev.event_type == PointerEventType::MOVE
+                                && !is_hover_move(ev)
+                                && ev.pointer_type == p_type
+                                && ev.buttons == buttons =>
+                        {
+                            len += 1;
+                        }
+                        _ => break,
                     }
-                    _ => false,
-                };
-                if should_drop_front {
-                    pending.pop_front();
-                } else {
-                    break;
                 }
+                len
+            }
+            _ => 0,
+        };
+
+        if run_len > 6 {
+            let mut kept_indices: Vec<usize> = Vec::with_capacity(run_len);
+            let mut last_x = 0.0;
+            let mut last_y = 0.0;
+            for i in 0..run_len {
+                if let MessageInbound::PointerEvent(ev) = &pending[i] {
+                    let is_endpoint = i == 0 || i + 1 == run_len;
+                    if is_endpoint
+                        || (ev.x - last_x).abs() + (ev.y - last_y).abs() >= 0.0012
+                    {
+                        kept_indices.push(i);
+                        last_x = ev.x;
+                        last_y = ev.y;
+                    }
+                }
+            }
+
+            // Heavy backlog: bucketed max perpendicular deviation decimation down to 10 points
+            if kept_indices.len() > 12 {
+                const TARGET_LEN: usize = 10;
+                const BUCKETS: usize = TARGET_LEN - 2;
+                let n = kept_indices.len();
+                let interior_len = n - 2;
+                let mut decimated: Vec<usize> = Vec::with_capacity(TARGET_LEN);
+                decimated.push(kept_indices[0]);
+
+                let get_xy = |q_idx: usize| -> (f64, f64) {
+                    if let MessageInbound::PointerEvent(ev) = &pending[q_idx] {
+                        (ev.x, ev.y)
+                    } else {
+                        (0.0, 0.0)
+                    }
+                };
+
+                for b in 0..BUCKETS {
+                    let b_start = 1 + (b * interior_len) / BUCKETS;
+                    let b_end = 1 + ((b + 1) * interior_len) / BUCKETS;
+                    if b_start >= b_end {
+                        continue;
+                    }
+                    let (ax, ay) = get_xy(*decimated.last().unwrap());
+                    let (bx, by) = get_xy(kept_indices[b_end]);
+                    let abx = bx - ax;
+                    let aby = by - ay;
+                    let ab_len_sq = abx * abx + aby * aby;
+
+                    let mut best_pos = (b_start + b_end) / 2;
+                    let mut best_dist_sq = -1.0f64;
+                    if ab_len_sq > 1e-12 {
+                        for pos in b_start..b_end {
+                            let (px, py) = get_xy(kept_indices[pos]);
+                            let cross = (px - ax) * aby - (py - ay) * abx;
+                            let dist_sq = (cross * cross) / ab_len_sq;
+                            if dist_sq > best_dist_sq {
+                                best_dist_sq = dist_sq;
+                                best_pos = pos;
+                            }
+                        }
+                        if best_dist_sq <= 1e-12 {
+                            best_pos = (b_start + b_end) / 2;
+                        }
+                    }
+                    decimated.push(kept_indices[best_pos]);
+                }
+                decimated.push(kept_indices[n - 1]);
+                kept_indices = decimated;
+            }
+
+            if kept_indices.len() < run_len {
+                let tail: Vec<MessageInbound> = pending.drain(run_len..).collect();
+                let mut run_msgs: Vec<Option<MessageInbound>> =
+                    pending.drain(..).map(Some).collect();
+                for idx in kept_indices {
+                    if let Some(msg) = run_msgs[idx].take() {
+                        pending.push_back(msg);
+                    }
+                }
+                pending.extend(tail);
             }
         }
     }
@@ -1605,6 +1697,47 @@ mod tests {
             }
             _ => panic!("expected contact MOVE at front"),
         }
+    }
+
+    #[test]
+    fn test_coalesce_pending_heavy_curve_preserves_arc_peak() {
+        let mut q = VecDeque::new();
+        for i in 0..30 {
+            let t = (i as f64) / 29.0;
+            let mut ev = make_pen_event(
+                PointerEventType::MOVE,
+                Button::PRIMARY,
+                0.5,
+                0.1 + 0.6 * t,
+                1000 + (i as u64) * 4,
+            );
+            ev.y = 0.5 - 0.25 * (std::f64::consts::PI * t).sin();
+            q.push_back(MessageInbound::PointerEvent(ev));
+        }
+        let mut up = make_pen_event(PointerEventType::UP, Button::NONE, 0.0, 0.7, 1200);
+        up.y = 0.5;
+        q.push_back(MessageInbound::PointerEvent(up));
+
+        WsWeylusReceiver::coalesce_pending(&mut q);
+        assert!(q.len() <= 12, "expected heavy curve bounded to <= 12, got {}", q.len());
+        match q.front() {
+            Some(MessageInbound::PointerEvent(ev)) => {
+                assert_eq!(ev.event_type, PointerEventType::MOVE);
+                assert!((ev.x - 0.1).abs() < 1e-6, "expected first curve point preserved, got x={}", ev.x);
+            }
+            _ => panic!("expected first curve MOVE preserved at front"),
+        }
+        match q.back() {
+            Some(MessageInbound::PointerEvent(ev)) => assert_eq!(ev.event_type, PointerEventType::UP),
+            _ => panic!("expected UP event preserved at back"),
+        }
+        let has_arc_peak = q.iter().any(|m| match m {
+            MessageInbound::PointerEvent(ev) => {
+                ev.event_type == PointerEventType::MOVE && ev.y <= 0.28
+            }
+            _ => false,
+        });
+        assert!(has_arc_peak, "expected curve peak (y <= 0.28) to be preserved after decimation");
     }
 
     #[test]

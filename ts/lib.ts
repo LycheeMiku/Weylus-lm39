@@ -70,6 +70,10 @@ class Settings {
     pressure_sensitivity: HTMLInputElement;
     gamma_out: HTMLOutputElement;
     min_pressure: HTMLInputElement;
+    stroke_smoothing_preset: HTMLSelectElement;
+    stroke_smoothing: HTMLInputElement;
+    stroke_smooth_out: HTMLOutputElement;
+    anti_staircase: HTMLInputElement;
     rotation_sensitivity: HTMLInputElement;
     rotation_sens_out: HTMLOutputElement;
     tilt_sensitivity: HTMLInputElement;
@@ -88,7 +92,7 @@ class Settings {
     hoverRateSetting: string = "auto";
     hoverRateHz: number = 60;
     hoverIntervalMs: number = 0;
-    contactRateHz: number = 0;
+    contactRateHz: number = 120;
     contactIntervalMs: number = 0;
     hudMode: string = "status";
     strokePreview: boolean = true;
@@ -99,6 +103,8 @@ class Settings {
     shortcutBarCollapsed: boolean = false;
     minPressure: number = 0;
     gamma: number = 1.0;
+    strokeSmoothing: number = 0.45;
+    antiStaircase: boolean = true;
     rotationSensitivity: number = 0.35;
     tiltSensitivity: number = 0.5;
     angleSmoothing: number = 0.5;
@@ -122,6 +128,10 @@ class Settings {
         this.pressure_sensitivity = document.getElementById("pressure_sensitivity") as HTMLInputElement;
         this.gamma_out = document.getElementById("gamma_out") as HTMLOutputElement;
         this.min_pressure = document.getElementById("min_pressure") as HTMLInputElement;
+        this.stroke_smoothing_preset = document.getElementById("stroke_smoothing_preset") as HTMLSelectElement;
+        this.stroke_smoothing = document.getElementById("stroke_smoothing") as HTMLInputElement;
+        this.stroke_smooth_out = document.getElementById("stroke_smooth_out") as HTMLOutputElement;
+        this.anti_staircase = document.getElementById("anti_staircase") as HTMLInputElement;
         this.rotation_sensitivity = document.getElementById("rotation_sensitivity") as HTMLInputElement;
         this.rotation_sens_out = document.getElementById("rotation_sens_out") as HTMLOutputElement;
         this.tilt_sensitivity = document.getElementById("tilt_sensitivity") as HTMLInputElement;
@@ -228,6 +238,46 @@ class Settings {
             };
         }
 
+        if (this.stroke_smoothing) {
+            this.stroke_smoothing.oninput = () => {
+                if (this.stroke_smooth_out) {
+                    this.stroke_smooth_out.value = formatPct(this.stroke_smoothing.valueAsNumber || 0);
+                }
+                if (this.stroke_smoothing_preset) {
+                    this.stroke_smoothing_preset.value = "custom";
+                }
+                this.refreshCache();
+            };
+            this.stroke_smoothing.onchange = () => {
+                this.save_and_sync();
+            };
+        }
+
+        if (this.stroke_smoothing_preset) {
+            this.stroke_smoothing_preset.onchange = () => {
+                let val = this.stroke_smoothing_preset.value;
+                if (val === "off") {
+                    if (this.stroke_smoothing) this.stroke_smoothing.value = "0";
+                } else if (val === "light") {
+                    if (this.stroke_smoothing) this.stroke_smoothing.value = "0.25";
+                } else if (val === "balanced") {
+                    if (this.stroke_smoothing) this.stroke_smoothing.value = "0.45";
+                } else if (val === "strong") {
+                    if (this.stroke_smoothing) this.stroke_smoothing.value = "0.75";
+                }
+                if (this.stroke_smooth_out && this.stroke_smoothing) {
+                    this.stroke_smooth_out.value = formatPct(this.stroke_smoothing.valueAsNumber || 0);
+                }
+                this.save_and_sync();
+            };
+        }
+
+        if (this.anti_staircase) {
+            this.anti_staircase.onchange = () => {
+                this.save_and_sync();
+            };
+        }
+
         this.pressure_sensitivity.oninput = () => {
             this.gamma_out.value = this.pressure_sensitivity.value;
             this.pressure_curve_preset.value = "custom";
@@ -330,7 +380,7 @@ class Settings {
             ? this.monitorRefreshHz
             : (Number(this.hoverRateSetting) || 0);
         this.hoverIntervalMs = this.hoverRateHz > 0 ? (1000.0 / this.hoverRateHz) * 0.75 : 0;
-        this.contactRateHz = this.contact_rate_select ? (Number(this.contact_rate_select.value) || 0) : 0;
+        this.contactRateHz = this.contact_rate_select ? (Number(this.contact_rate_select.value) || 0) : 120;
         this.contactIntervalMs = this.contactRateHz > 0 ? (1000.0 / this.contactRateHz) * 0.85 : 0;
         this.hudMode = this.hud_mode_select ? (this.hud_mode_select.value || "status") : "status";
         this.strokePreview = this.stroke_preview ? this.stroke_preview.checked : true;
@@ -351,6 +401,10 @@ class Settings {
         }
         this.minPressure = this.min_pressure ? (this.min_pressure.valueAsNumber || 0) : 0;
         this.gamma = this.pressure_sensitivity ? (this.pressure_sensitivity.valueAsNumber || 1.0) : 1.0;
+        this.strokeSmoothing = this.stroke_smoothing
+            ? (isNaN(this.stroke_smoothing.valueAsNumber) ? 0.45 : this.stroke_smoothing.valueAsNumber)
+            : 0.45;
+        this.antiStaircase = this.anti_staircase ? this.anti_staircase.checked : true;
         this.rotationSensitivity = this.rotation_sensitivity
             ? (isNaN(this.rotation_sensitivity.valueAsNumber) ? 0.35 : this.rotation_sensitivity.valueAsNumber)
             : 0.35;
@@ -370,6 +424,9 @@ class Settings {
         }
         if (this.angle_smooth_out) {
             this.angle_smooth_out.value = `${Math.round(this.angleSmoothing * 100)}%`;
+        }
+        if (this.stroke_smooth_out) {
+            this.stroke_smooth_out.value = `${Math.round(this.strokeSmoothing * 100)}%`;
         }
 
         document.body.classList.toggle("eco-mode", this.ecoMode);
@@ -459,6 +516,8 @@ class Settings {
             orientation: Number(this.orientation_select.value) || 0,
             pressure_curve: this.pressure_curve_preset.value,
             pressure_sensitivity: this.gamma,
+            stroke_smoothing: this.strokeSmoothing,
+            anti_staircase: this.antiStaircase,
         };
         if (this.webSocket.readyState === WebSocket.OPEN) {
             this.webSocket.send(JSON.stringify({ Config: conf }));
@@ -474,7 +533,8 @@ class Settings {
             canvas_bg: this.canvas_bg_select.value,
             hover_rate: this.hover_rate_select ? this.hover_rate_select.value : "auto",
             hover_rate_v2: true,
-            contact_rate: this.contact_rate_select ? this.contact_rate_select.value : "0",
+            contact_rate: this.contact_rate_select ? this.contact_rate_select.value : "120",
+            contact_rate_v2: true,
             hud_mode: this.hud_mode_select ? this.hud_mode_select.value : "status",
             stroke_preview: this.stroke_preview.checked,
             preview_rate: this.preview_rate_select ? this.preview_rate_select.value : "24",
@@ -485,6 +545,9 @@ class Settings {
             pressure_curve_preset: this.pressure_curve_preset.value,
             pressure_sensitivity: this.pressure_sensitivity.value,
             min_pressure: this.min_pressure.value,
+            stroke_smoothing_preset: this.stroke_smoothing_preset ? this.stroke_smoothing_preset.value : "balanced",
+            stroke_smoothing: this.stroke_smoothing ? this.stroke_smoothing.value : "0.45",
+            anti_staircase: this.anti_staircase ? this.anti_staircase.checked : true,
             rotation_sensitivity: this.rotation_sensitivity ? this.rotation_sensitivity.value : "0.35",
             tilt_sensitivity: this.tilt_sensitivity ? this.tilt_sensitivity.value : "0.5",
             angle_smoothing: this.angle_smoothing ? this.angle_smoothing.value : "0.5",
@@ -522,8 +585,17 @@ class Settings {
                     this.hover_rate_select.value = "auto";
                 }
             }
-            if (data.contact_rate !== undefined && this.contact_rate_select) {
-                this.contact_rate_select.value = String(data.contact_rate);
+            if (this.contact_rate_select) {
+                if (data.contact_rate !== undefined) {
+                    let cr = String(data.contact_rate);
+                    // One-time migration from legacy default "0" (240 Hz) to "120" (matches backend ceiling)
+                    if (cr === "0" && !data.contact_rate_v2) {
+                        cr = "120";
+                    }
+                    this.contact_rate_select.value = cr;
+                } else {
+                    this.contact_rate_select.value = "120";
+                }
             }
             if (this.hud_mode_select) {
                 if (data.hud_mode !== undefined) {
@@ -554,6 +626,18 @@ class Settings {
                 this.gamma_out.value = data.pressure_sensitivity;
             }
             if (data.min_pressure !== undefined) this.min_pressure.value = data.min_pressure;
+            if (data.stroke_smoothing_preset !== undefined && this.stroke_smoothing_preset) {
+                this.stroke_smoothing_preset.value = data.stroke_smoothing_preset;
+            }
+            if (data.stroke_smoothing !== undefined && this.stroke_smoothing) {
+                this.stroke_smoothing.value = data.stroke_smoothing;
+                if (this.stroke_smooth_out) {
+                    this.stroke_smooth_out.value = `${Math.round((Number(data.stroke_smoothing) || 0) * 100)}%`;
+                }
+            }
+            if (data.anti_staircase !== undefined && this.anti_staircase) {
+                this.anti_staircase.checked = !!data.anti_staircase;
+            }
             if (data.rotation_sensitivity !== undefined && this.rotation_sensitivity) {
                 this.rotation_sensitivity.value = data.rotation_sensitivity;
             }
@@ -1301,11 +1385,140 @@ class PenAngleFilter {
     }
 }
 
+class PenStrokeFilter {
+    active: boolean = false;
+    lastRawX: number = 0;
+    lastRawY: number = 0;
+    filtX: number = 0;
+    filtY: number = 0;
+    edX: number = 0;
+    edY: number = 0;
+    filtPressure: number = 0;
+    lastTimeMs: number = 0;
+
+    // Pre-allocated scalar outputs (zero object allocation on 240Hz hot path)
+    outCssX: number = 0;
+    outCssY: number = 0;
+    outPressure: number = 0;
+
+    reset() {
+        this.active = false;
+        this.lastTimeMs = 0;
+        this.edX = 0;
+        this.edY = 0;
+    }
+
+    process(
+        cssX: number,
+        cssY: number,
+        pressure: number,
+        timeMs: number,
+        evTypeByte: number,
+        isContact: boolean,
+        isEraser: boolean,
+        strength: number
+    ) {
+        if (strength <= 0.001 || isEraser) {
+            if (this.active) this.reset();
+            this.outCssX = cssX;
+            this.outCssY = cssY;
+            this.outPressure = pressure;
+            return;
+        }
+
+        const isEnd = evTypeByte === PointerEventCode.UP || evTypeByte === PointerEventCode.CANCEL;
+        if (!isContact && !isEnd) {
+            if (this.active) this.reset();
+            this.outCssX = cssX;
+            this.outCssY = cssY;
+            this.outPressure = pressure;
+            return;
+        }
+
+        if (evTypeByte === PointerEventCode.DOWN || !this.active) {
+            this.lastRawX = cssX;
+            this.lastRawY = cssY;
+            this.filtX = cssX;
+            this.filtY = cssY;
+            this.edX = 0;
+            this.edY = 0;
+            this.filtPressure = pressure;
+            this.lastTimeMs = timeMs;
+            this.active = isContact && !isEnd;
+            this.outCssX = cssX;
+            this.outCssY = cssY;
+            this.outPressure = pressure;
+            return;
+        }
+
+        if (isEnd) {
+            // Anti-lift-off-hook: hold filtered endpoint during slow release micro-drift;
+            // blend forward on fast flicks so sharp tails are preserved without noise spikes.
+            let dist = Math.hypot(cssX - this.filtX, cssY - this.filtY);
+            if (dist <= 4.0) {
+                this.outCssX = this.filtX;
+                this.outCssY = this.filtY;
+            } else {
+                this.outCssX = this.filtX + (cssX - this.filtX) * 0.65;
+                this.outCssY = this.filtY + (cssY - this.filtY) * 0.65;
+            }
+            this.outPressure = 0;
+            this.reset();
+            return;
+        }
+
+        // Active contact MOVE: isotropic 2D One Euro Filter in CSS pixels
+        let dtMs = timeMs - this.lastTimeMs;
+        if (dtMs <= 0.25) {
+            dtMs = 4.167;
+        } else if (dtMs > 120) {
+            dtMs = 100.0;
+        }
+        let dtSec = dtMs * 0.001;
+        this.lastTimeMs = timeMs;
+
+        let vx = (cssX - this.lastRawX) / dtSec;
+        let vy = (cssY - this.lastRawY) / dtSec;
+        this.lastRawX = cssX;
+        this.lastRawY = cssY;
+
+        let rD = 2.0 * Math.PI * 1.0 * dtSec;
+        let aD = rD / (rD + 1.0);
+        this.edX += (vx - this.edX) * aD;
+        this.edY += (vy - this.edY) * aD;
+
+        let speed = Math.hypot(this.edX, this.edY);
+        let s = Math.max(0, Math.min(1, strength));
+        let minCutoff = 14.0 * Math.pow(0.13, s);
+        let beta = 0.055 * Math.pow(0.18, s);
+        let cutoff = minCutoff + beta * speed;
+        let rX = 2.0 * Math.PI * cutoff * dtSec;
+        let aX = rX / (rX + 1.0);
+
+        this.filtX += (cssX - this.filtX) * aX;
+        this.filtY += (cssY - this.filtY) * aX;
+
+        let tauP = s * 18.0;
+        if (pressure > 0 && tauP > 0.5) {
+            let aP = 1.0 - Math.exp(-dtMs / tauP);
+            this.filtPressure += (pressure - this.filtPressure) * aP;
+        } else {
+            this.filtPressure = pressure;
+        }
+
+        this.outCssX = this.filtX;
+        this.outCssY = this.filtY;
+        this.outPressure = this.filtPressure;
+    }
+}
+
 class PointerHandler {
     webSocket: WebSocket;
     canvas: HTMLCanvasElement;
     hud: HudOverlay;
     angleFilter: PenAngleFilter;
+    strokeFilter: PenStrokeFilter;
+    lastCoalescedBatchEndTs: number = 0;
     debugOverlayEl: HTMLElement | null;
     lastDebugUpdateMs: number = 0;
     rateWindowStartMs: number = 0;
@@ -1348,6 +1561,7 @@ class PointerHandler {
         this.canvas = document.getElementById("tablet_canvas") as HTMLCanvasElement;
         this.hud = hud;
         this.angleFilter = new PenAngleFilter();
+        this.strokeFilter = new PenStrokeFilter();
         this.debugOverlayEl = document.getElementById("debug_overlay");
         this.txBuf = new ArrayBuffer(32 * BINARY_EVENT_BYTES);
         this.txView = new DataView(this.txBuf);
@@ -1462,6 +1676,8 @@ class PointerHandler {
         } catch (_) {}
         this.activeContactPointerId = null;
         this.lastContactSendWallMs = 0;
+        this.strokeFilter.reset();
+        this.lastCoalescedBatchEndTs = 0;
         this.stopContactHeartbeat();
         this.setDrawingUi(false);
     }
@@ -1560,6 +1776,8 @@ class PointerHandler {
                 this.stopContactHeartbeat();
                 this.setDrawingUi(false);
             }
+            this.strokeFilter.reset();
+            this.lastCoalescedBatchEndTs = 0;
             // Suppress hover frames while an Office KeyTip sequence (e.g. Alt -> D -> L) is running
             // so Windows Ink pointer messages cannot dismiss the Ribbon KeyTips mid-sequence.
             if (shortcutManager && shortcutManager.seqRunning) {
@@ -1586,6 +1804,7 @@ class PointerHandler {
             this.lastHoverSentTs = 0;
             if (!isMove) {
                 this.lastContactSentTs = 0;
+                this.lastCoalescedBatchEndTs = 0;
             }
         }
 
@@ -1593,6 +1812,7 @@ class PointerHandler {
         let ar = tabletEngine.activeRect;
         let minP = settings.minPressure;
         let gamma = settings.gamma;
+        let strokeSmooth = settings.strokeSmoothing;
         let rotSens = settings.rotationSensitivity;
         let tiltSens = settings.tiltSensitivity;
         let angleSmooth = settings.angleSmoothing;
@@ -1627,15 +1847,42 @@ class PointerHandler {
         let written = 0;
         let isLeave = evTypeByte === PointerEventCode.LEAVE || evTypeByte === PointerEventCode.CANCEL;
 
+        // Detect collapsed or non-monotonic Safari coalesced timestamps
+        let synthesizeTs = false;
+        if (count > 1) {
+            let prevT = rawEvents[0].timeStamp || 0;
+            let lastT = rawEvents[count - 1].timeStamp || 0;
+            if (lastT <= prevT) {
+                synthesizeTs = true;
+            } else {
+                for (let k = 1; k < count; k++) {
+                    let curT = rawEvents[k].timeStamp || 0;
+                    if (curT <= prevT) {
+                        synthesizeTs = true;
+                        break;
+                    }
+                    prevT = curT;
+                }
+            }
+        }
+        let batchEndTs = event.timeStamp || nowMs;
+        let synthStartTs = batchEndTs;
+        let synthSpanTs = 0;
+        if (synthesizeTs) {
+            let deltaBatch = batchEndTs - this.lastCoalescedBatchEndTs;
+            synthSpanTs = (this.lastCoalescedBatchEndTs > 0 && deltaBatch > 0 && deltaBatch <= 60)
+                ? deltaBatch
+                : (count * 4.167);
+            synthStartTs = batchEndTs - synthSpanTs;
+        }
+
         for (let i = 0; i < count; i++) {
             let ev = rawEvents[i];
+            let evTs = synthesizeTs
+                ? (synthStartTs + ((i + 1) / count) * synthSpanTs)
+                : (ev.timeStamp || nowMs);
             let cssX = ev.clientX - rect.left;
             let cssY = ev.clientY - rect.top;
-
-            let normX = (cssX - ar.x) / ar.w;
-            let normY = (cssY - ar.y) / ar.h;
-            normX = Math.max(0, Math.min(1, normX));
-            normY = Math.max(0, Math.min(1, normY));
 
             // Pressure curve & sensitivity mapping
             let pressure = ev.pressure;
@@ -1655,6 +1902,32 @@ class PointerHandler {
                 evButtons |= 32;
             }
             let isEraserActive = (evButtons & 32) !== 0;
+
+            // Feed EVERY 240Hz coalesced sample into the stroke filter BEFORE transmission gating
+            if (evPointerType === "pen") {
+                if (strokeSmooth > 0.001) {
+                    this.strokeFilter.process(
+                        cssX,
+                        cssY,
+                        pressure,
+                        evTs,
+                        evTypeByte,
+                        isContact,
+                        isEraserActive,
+                        strokeSmooth
+                    );
+                    cssX = this.strokeFilter.outCssX;
+                    cssY = this.strokeFilter.outCssY;
+                    pressure = this.strokeFilter.outPressure;
+                } else if (this.strokeFilter.active) {
+                    this.strokeFilter.reset();
+                }
+            }
+
+            let normX = (cssX - ar.x) / ar.w;
+            let normY = (cssY - ar.y) / ar.h;
+            normX = Math.max(0, Math.min(1, normX));
+            normY = Math.max(0, Math.min(1, normY));
 
             if (i === count - 1) {
                 let drawingNow = isContact && !isLeave && evTypeByte !== PointerEventCode.UP;
@@ -1725,7 +1998,6 @@ class PointerHandler {
                 }
             }
 
-            let evTs = ev.timeStamp || nowMs;
             if (isMove && isContact && contactInterval > 0 && this.lastContactSentTs > 0) {
                 let dtContact = evTs - this.lastContactSentTs;
                 if (dtContact >= 0 && dtContact < contactInterval) {
@@ -1744,7 +2016,7 @@ class PointerHandler {
                 let twistStr = outTwist === TWIST_DISABLED ? "OFF" : `${outTwist}°`;
                 let modeStr = isContact ? "Draw" : "Hover";
                 this.debugOverlayEl.textContent =
-                    `${modeStr} ${this.currentRateHz} Hz | Twist: ${Math.round(rawTwist)}° → ${twistStr} (${Math.round(rotSens * 100)}%) | ` +
+                    `${modeStr} ${this.currentRateHz} Hz | Smooth: ${Math.round(strokeSmooth * 100)}% | Twist: ${Math.round(rawTwist)}° → ${twistStr} (${Math.round(rotSens * 100)}%) | ` +
                     `Tilt: (${Math.round(rawTiltX)},${Math.round(rawTiltY)}) → (${tx},${ty}) (${Math.round(tiltSens * 100)}%)`;
             }
 
@@ -1814,6 +2086,10 @@ class PointerHandler {
 
         if (usedSingleArr) {
             this.singleEventArr[0] = null as any;
+        }
+
+        if (isMove && !isPureHoverMove) {
+            this.lastCoalescedBatchEndTs = batchEndTs;
         }
 
         if (written > 0 && this.webSocket.readyState === WebSocket.OPEN) {
@@ -2977,6 +3253,8 @@ function init() {
         if (pointerHandler) {
             pointerHandler.stopContactHeartbeat();
             pointerHandler.activeContactPointerId = null;
+            pointerHandler.strokeFilter.reset();
+            pointerHandler.lastCoalescedBatchEndTs = 0;
             pointerHandler.setDrawingUi(false);
         }
         if (shortcutManager) {

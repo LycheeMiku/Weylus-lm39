@@ -240,6 +240,8 @@ pub struct WindowsInput {
     pub stylus_only: bool,
     pub orientation: u16,
     pub pressure_sensitivity: f64,
+    pub stroke_smoothing: f64,
+    pub anti_staircase: bool,
 }
 
 impl WindowsInput {
@@ -264,6 +266,8 @@ impl WindowsInput {
                 stylus_only: false,
                 orientation: 0,
                 pressure_sensitivity: 1.0,
+                stroke_smoothing: 0.45,
+                anti_staircase: true,
             }
         }
     }
@@ -538,6 +542,44 @@ fn compute_pen_flags(has_secondary: bool, has_eraser: bool, in_contact: bool) ->
         }
     }
     flags
+}
+
+fn anti_staircase_min_step_px(anti_staircase: bool, stroke_smoothing: f64) -> f64 {
+    if !anti_staircase {
+        return 0.0;
+    }
+    let s = stroke_smoothing.clamp(0.0, 1.0);
+    if s <= 0.001 {
+        1.15
+    } else {
+        1.1 + s * 0.9
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_skip_contact_update(
+    x: i32,
+    y: i32,
+    pressure: u32,
+    last_x: i32,
+    last_y: i32,
+    last_pressure: u32,
+    elapsed_since_last_inject: Option<Duration>,
+    min_step_px: f64,
+) -> bool {
+    let dx = (x - last_x) as f64;
+    let dy = (y - last_y) as f64;
+    let dist_sq = dx * dx + dy * dy;
+    let pressure_delta = pressure.abs_diff(last_pressure);
+    let elapsed_ms = elapsed_since_last_inject.map_or(u64::MAX, |d| d.as_millis() as u64);
+
+    if dist_sq == 0.0 {
+        pressure_delta < 32 && elapsed_ms < 300
+    } else if min_step_px > 0.0 && dist_sq < min_step_px * min_step_px {
+        pressure_delta < 48 && elapsed_ms < 25
+    } else {
+        false
+    }
 }
 
 fn map_dom_code_to_vk(code: &str, location: KeyboardLocation) -> Option<(u16, bool)> {
@@ -851,10 +893,14 @@ impl InputDevice for WindowsInput {
         stylus_only: bool,
         orientation: u16,
         pressure_sensitivity: f64,
+        stroke_smoothing: f64,
+        anti_staircase: bool,
     ) {
         self.stylus_only = stylus_only;
         self.orientation = orientation;
         self.pressure_sensitivity = pressure_sensitivity;
+        self.stroke_smoothing = stroke_smoothing.clamp(0.0, 1.0);
+        self.anti_staircase = anti_staircase;
     }
 
     fn send_pointer_event(&mut self, event: &PointerEvent) {
@@ -1051,6 +1097,33 @@ impl InputDevice for WindowsInput {
                     && self.pen_tracker.last_pen_flags == pen_flags
                 {
                     return;
+                }
+
+                // Suppress same-pixel pressure ripple and 1px staircase micro-steps during
+                // active ink contact. last_pen_activity is already refreshed above so
+                // long-press Ink-to-Shape heartbeats and idle watchdog remain intact.
+                if is_pure_update
+                    && next_in_contact
+                    && !has_eraser
+                    && self.pen_tracker.has_last
+                    && self.pen_tracker.last_pointer_flags == pointer_flags
+                    && self.pen_tracker.last_pen_flags == pen_flags
+                {
+                    let min_step_px =
+                        anti_staircase_min_step_px(self.anti_staircase, self.stroke_smoothing);
+                    let elapsed = self.last_inject_at.map(|t| t.elapsed());
+                    if should_skip_contact_update(
+                        x,
+                        y,
+                        pressure_val,
+                        self.pen_tracker.last_x,
+                        self.pen_tracker.last_y,
+                        self.pen_tracker.last_pressure,
+                        elapsed,
+                        min_step_px,
+                    ) {
+                        return;
+                    }
                 }
 
                 let min_gap_us = if button_change_type != POINTER_CHANGE_NONE {
@@ -1534,6 +1607,46 @@ mod tests {
         assert_eq!(update_adaptive_backoff(8_000, Duration::from_millis(40)), 16_000);
         assert_eq!(update_adaptive_backoff(16_000, Duration::from_millis(1)), 14_000);
         assert_eq!(update_adaptive_backoff(1_000, Duration::from_millis(1)), 0);
+    }
+
+    #[test]
+    fn test_anti_staircase_min_step_px() {
+        assert_eq!(anti_staircase_min_step_px(false, 0.45), 0.0);
+        assert!((anti_staircase_min_step_px(true, 0.0) - 1.15).abs() < 1e-6);
+        assert!((anti_staircase_min_step_px(true, 0.45) - 1.505).abs() < 1e-6);
+        assert!((anti_staircase_min_step_px(true, 1.0) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_should_skip_contact_update() {
+        // Same pixel + small pressure jitter -> skip
+        assert!(should_skip_contact_update(
+            100, 100, 505, 100, 100, 500, Some(Duration::from_millis(10)), 1.5
+        ));
+        // Same pixel + big pressure change -> emit
+        assert!(!should_skip_contact_update(
+            100, 100, 540, 100, 100, 500, Some(Duration::from_millis(10)), 1.5
+        ));
+        // Same pixel + stationary heartbeat -> emit
+        assert!(!should_skip_contact_update(
+            100, 100, 500, 100, 100, 500, Some(Duration::from_millis(300)), 1.5
+        ));
+        // 1px orthogonal step with min_step_px = 1.5 and elapsed = 8ms -> skip
+        assert!(should_skip_contact_update(
+            101, 100, 500, 100, 100, 500, Some(Duration::from_millis(8)), 1.5
+        ));
+        // 1px orthogonal step with min_step_px = 1.5 and elapsed = 25ms -> emit (timeout flush)
+        assert!(!should_skip_contact_update(
+            101, 100, 500, 100, 100, 500, Some(Duration::from_millis(25)), 1.5
+        ));
+        // 2px diagonal step (2, 1) with min_step_px = 1.5 -> emit
+        assert!(!should_skip_contact_update(
+            102, 101, 500, 100, 100, 500, Some(Duration::from_millis(8)), 1.5
+        ));
+        // min_step_px = 0.0 (anti-staircase disabled) with 1px step -> emit
+        assert!(!should_skip_contact_update(
+            101, 100, 500, 100, 100, 500, Some(Duration::from_millis(8)), 0.0
+        ));
     }
 
     #[test]

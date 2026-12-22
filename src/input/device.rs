@@ -20,6 +20,8 @@ pub trait InputDevice {
         _stylus_only: bool,
         _orientation: u16,
         _pressure_sensitivity: f64,
+        _stroke_smoothing: f64,
+        _anti_staircase: bool,
     ) {
     }
     fn on_idle_tick(&mut self) {}
