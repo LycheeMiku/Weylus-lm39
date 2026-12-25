@@ -191,7 +191,12 @@ class Settings {
         if (debug_check) {
             debug_check.onchange = () => {
                 let dbg = document.getElementById("debug_overlay");
-                if (dbg) dbg.classList.toggle("hide", !debug_check.checked);
+                if (dbg) {
+                    dbg.classList.toggle("hide", !debug_check.checked);
+                    if (debug_check.checked) {
+                        dbg.textContent = `Wake: ${screenWakeLock.getStatusLabel()}`;
+                    }
+                }
                 this.refreshCache();
                 this.save_settings();
             };
@@ -2017,7 +2022,7 @@ class PointerHandler {
                 let modeStr = isContact ? "Draw" : "Hover";
                 this.debugOverlayEl.textContent =
                     `${modeStr} ${this.currentRateHz} Hz | Smooth: ${Math.round(strokeSmooth * 100)}% | Twist: ${Math.round(rawTwist)}° → ${twistStr} (${Math.round(rotSens * 100)}%) | ` +
-                    `Tilt: (${Math.round(rawTiltX)},${Math.round(rawTiltY)}) → (${tx},${ty}) (${Math.round(tiltSens * 100)}%)`;
+                    `Tilt: (${Math.round(rawTiltX)},${Math.round(rawTiltY)}) → (${tx},${ty}) (${Math.round(tiltSens * 100)}%) | Wake: ${screenWakeLock.getStatusLabel()}`;
             }
 
             let qx = Math.max(0, Math.min(65535, Math.round(normX * 65535)));
@@ -2117,36 +2122,178 @@ class PointerHandler {
     }
 }
 
+const WAKE_LOCK_RETRY_DELAYS_MS = [300, 1000, 3000, 8000];
+const WAKE_LOCK_WATCHDOG_MS = 15000;
+const WAKE_LOCK_LOG_THROTTLE_MS = 30000;
+
 class ScreenWakeLock {
     sentinel: any = null;
     shouldHold: boolean = false;
     requestInFlight: boolean = false;
+    requestGen: number = 0;
+    intentionalReleases: WeakSet<object> = new WeakSet();
+    retryTimer: any = null;
+    retryAttempt: number = 0;
+    watchdogTimer: any = null;
     loggedUnsupported: boolean = false;
+    lastError: string = "";
+    lastWarnKey: string = "";
+    lastWarnMs: number = 0;
+    unexpectedReleaseCount: number = 0;
+    hadFailureOrDrop: boolean = false;
 
     isSupported(): boolean {
         let nav: any = typeof navigator !== "undefined" ? navigator : null;
         return !!(nav && nav.wakeLock && typeof nav.wakeLock.request === "function");
     }
 
+    pruneStaleSentinel(): boolean {
+        if (this.sentinel !== null && this.sentinel.released === true) {
+            this.sentinel = null;
+            return true;
+        }
+        return false;
+    }
+
+    hasActiveLock(): boolean {
+        this.pruneStaleSentinel();
+        return this.sentinel !== null;
+    }
+
     needsAcquire(): boolean {
         return this.shouldHold &&
-            this.sentinel === null &&
+            !this.hasActiveLock() &&
             !this.requestInFlight &&
             document.visibilityState === "visible" &&
             this.isSupported();
     }
 
-    setActive(active: boolean) {
-        this.shouldHold = active;
-        if (active) {
-            this.acquire();
-        } else {
-            this.release();
+    getStatusLabel(): string {
+        if (!this.shouldHold) return "Off";
+        if (!this.isSupported()) return "Unsupported";
+        if (this.hasActiveLock()) return "Active";
+        if (this.requestInFlight) return "Acquiring";
+        if (this.lastError) return `Blocked (${this.lastError})`;
+        return "Pending";
+    }
+
+    clearRetryTimer() {
+        if (this.retryTimer !== null) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
         }
     }
 
-    acquire() {
-        if (!this.shouldHold || this.sentinel !== null || this.requestInFlight) {
+    startWatchdog() {
+        if (!this.shouldHold || document.visibilityState !== "visible" || !this.isSupported()) {
+            return;
+        }
+        if (this.watchdogTimer !== null) {
+            return;
+        }
+        this.watchdogTimer = setInterval(() => this.onWatchdogTick(), WAKE_LOCK_WATCHDOG_MS);
+    }
+
+    stopWatchdog() {
+        if (this.watchdogTimer !== null) {
+            clearInterval(this.watchdogTimer);
+            this.watchdogTimer = null;
+        }
+    }
+
+    onWatchdogTick() {
+        if (!this.shouldHold || document.visibilityState !== "visible") {
+            this.stopWatchdog();
+            return;
+        }
+        if (this.pruneStaleSentinel()) {
+            this.unexpectedReleaseCount++;
+            this.hadFailureOrDrop = true;
+            this.retryAttempt = 0;
+            this.logRateLimited(
+                LogLevel.INFO,
+                "stale-sentinel",
+                `Screen Wake Lock sentinel became released silently (count=${this.unexpectedReleaseCount}); re-acquiring`
+            );
+        }
+        if (!this.hasActiveLock() && !this.requestInFlight) {
+            this.acquire("watchdog");
+        }
+    }
+
+    logRateLimited(level: LogLevel, key: string, msg: string) {
+        let now = Date.now();
+        if (this.lastWarnKey === key && now - this.lastWarnMs < WAKE_LOCK_LOG_THROTTLE_MS) {
+            return;
+        }
+        this.lastWarnKey = key;
+        this.lastWarnMs = now;
+        log(level, msg);
+    }
+
+    setActive(active: boolean) {
+        this.shouldHold = active;
+        if (active) {
+            this.retryAttempt = 0;
+            if (document.visibilityState === "visible") {
+                this.startWatchdog();
+                this.acquire("activate");
+            }
+        } else {
+            this.stopWatchdog();
+            this.clearRetryTimer();
+            this.release(true);
+        }
+    }
+
+    onPageHidden() {
+        this.stopWatchdog();
+        this.clearRetryTimer();
+        this.release(false);
+    }
+
+    onPageVisible(reason: string) {
+        if (!this.shouldHold || document.visibilityState !== "visible") {
+            return;
+        }
+        this.retryAttempt = 0;
+        this.clearRetryTimer();
+        this.startWatchdog();
+        if (!this.hasActiveLock()) {
+            this.acquire(reason);
+        }
+    }
+
+    onUserGesture() {
+        if (!this.shouldHold || document.visibilityState !== "visible" || this.hasActiveLock() || this.requestInFlight) {
+            return;
+        }
+        this.retryAttempt = 0;
+        this.clearRetryTimer();
+        this.startWatchdog();
+        this.acquire("gesture");
+    }
+
+    scheduleRetry(reason: string) {
+        if (!this.shouldHold ||
+            document.visibilityState !== "visible" ||
+            this.hasActiveLock() ||
+            this.retryTimer !== null ||
+            !this.isSupported()) {
+            return;
+        }
+        if (this.retryAttempt >= WAKE_LOCK_RETRY_DELAYS_MS.length) {
+            return;
+        }
+        let delay = WAKE_LOCK_RETRY_DELAYS_MS[this.retryAttempt++];
+        this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            this.acquire(`retry:${reason}`);
+        }, delay);
+    }
+
+    acquire(reason: string = "manual") {
+        if (!this.shouldHold || this.hasActiveLock() || this.requestInFlight) {
             return;
         }
         if (document.visibilityState !== "visible") {
@@ -2155,42 +2302,102 @@ class ScreenWakeLock {
         if (!this.isSupported()) {
             if (!this.loggedUnsupported) {
                 this.loggedUnsupported = true;
-                log(LogLevel.DEBUG, "Screen Wake Lock API unavailable (requires HTTPS secure context)");
+                log(LogLevel.INFO, "Screen Wake Lock API unavailable (requires HTTPS secure context)");
             }
             return;
         }
+        this.clearRetryTimer();
         this.requestInFlight = true;
+        const gen = ++this.requestGen;
         (navigator as any).wakeLock.request("screen").then(
             (sentinel: any) => {
-                this.requestInFlight = false;
-                if (!this.shouldHold || document.visibilityState !== "visible") {
+                if (gen === this.requestGen) {
+                    this.requestInFlight = false;
+                }
+                if (gen !== this.requestGen || !this.shouldHold || document.visibilityState !== "visible") {
+                    if (sentinel && typeof sentinel === "object") {
+                        this.intentionalReleases.add(sentinel);
+                    }
                     if (sentinel && typeof sentinel.release === "function") {
                         sentinel.release().catch(() => {});
                     }
                     return;
                 }
+                if (!sentinel || sentinel.released === true) {
+                    this.hadFailureOrDrop = true;
+                    this.scheduleRetry("immediate-release");
+                    return;
+                }
                 this.sentinel = sentinel;
-                if (sentinel && typeof sentinel.addEventListener === "function") {
+                this.lastError = "";
+                this.retryAttempt = 0;
+                this.clearRetryTimer();
+                this.startWatchdog();
+                if (typeof sentinel.addEventListener === "function") {
                     sentinel.addEventListener("release", () => {
+                        let intentional = this.intentionalReleases.has(sentinel);
                         if (this.sentinel === sentinel) {
                             this.sentinel = null;
                         }
+                        if (!intentional && this.shouldHold && document.visibilityState === "visible") {
+                            this.unexpectedReleaseCount++;
+                            this.hadFailureOrDrop = true;
+                            this.retryAttempt = 0;
+                            this.logRateLimited(
+                                LogLevel.INFO,
+                                "os-release",
+                                `Screen Wake Lock released by system (count=${this.unexpectedReleaseCount}); retrying`
+                            );
+                            this.scheduleRetry("os-release");
+                        }
                     });
                 }
-                log(LogLevel.DEBUG, "Screen Wake Lock acquired");
+                if (this.hadFailureOrDrop) {
+                    this.hadFailureOrDrop = false;
+                    log(LogLevel.INFO, `Screen Wake Lock recovered (${reason})`);
+                } else {
+                    log(LogLevel.DEBUG, `Screen Wake Lock acquired (${reason})`);
+                }
             },
             (err: any) => {
-                this.requestInFlight = false;
-                log(LogLevel.DEBUG, `Screen Wake Lock request skipped: ${err?.name || err}`);
+                if (gen === this.requestGen) {
+                    this.requestInFlight = false;
+                }
+                if (gen !== this.requestGen || !this.shouldHold || document.visibilityState !== "visible") {
+                    return;
+                }
+                let errName = (err && err.name) ? String(err.name) : String(err || "Error");
+                this.lastError = errName;
+                this.hadFailureOrDrop = true;
+                this.logRateLimited(
+                    LogLevel.WARN,
+                    `err:${errName}`,
+                    `Screen Wake Lock request failed (${reason}): ${errName}`
+                );
+                this.scheduleRetry(reason);
             }
         );
     }
 
-    release() {
+    release(resetState: boolean = false) {
+        this.requestGen++;
+        this.requestInFlight = false;
+        this.clearRetryTimer();
         let s = this.sentinel;
         this.sentinel = null;
+        if (s && typeof s === "object") {
+            this.intentionalReleases.add(s);
+        }
         if (s && typeof s.release === "function") {
             s.release().catch(() => {});
+        }
+        if (resetState) {
+            this.retryAttempt = 0;
+            this.lastError = "";
+            this.lastWarnKey = "";
+            this.lastWarnMs = 0;
+            this.unexpectedReleaseCount = 0;
+            this.hadFailureOrDrop = false;
         }
     }
 }
@@ -3289,17 +3496,34 @@ document.addEventListener("visibilitychange", () => {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
         }
-        screenWakeLock.release();
+        screenWakeLock.onPageHidden();
     } else if (document.visibilityState === "visible") {
         retryConnect(false);
-        if (screenWakeLock.shouldHold) {
-            screenWakeLock.acquire();
-        }
+        screenWakeLock.onPageVisible("visibilitychange");
     }
 });
 
 window.addEventListener("pagehide", () => {
-    screenWakeLock.release();
+    screenWakeLock.onPageHidden();
+});
+
+window.addEventListener("pageshow", () => {
+    if (document.visibilityState === "visible") {
+        retryConnect(false);
+        screenWakeLock.onPageVisible("pageshow");
+    }
+});
+
+window.addEventListener("focus", () => {
+    screenWakeLock.onPageVisible("focus");
+});
+
+document.addEventListener("fullscreenchange", () => {
+    screenWakeLock.onPageVisible("fullscreenchange");
+});
+
+document.addEventListener("webkitfullscreenchange", () => {
+    screenWakeLock.onPageVisible("fullscreenchange");
 });
 
 window.addEventListener("online", () => {
@@ -3312,10 +3536,26 @@ window.addEventListener("pointerdown", () => {
     if (reconnectPaused && document.visibilityState === "visible") {
         retryConnect(true);
     }
-    if (screenWakeLock.needsAcquire()) {
-        screenWakeLock.acquire();
+    screenWakeLock.onUserGesture();
+}, { passive: true, capture: true });
+
+window.addEventListener("pointerup", () => {
+    screenWakeLock.onUserGesture();
+}, { passive: true, capture: true });
+
+window.addEventListener("touchend", () => {
+    screenWakeLock.onUserGesture();
+}, { passive: true, capture: true });
+
+window.addEventListener("click", () => {
+    screenWakeLock.onUserGesture();
+}, { passive: true, capture: true });
+
+window.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key !== "Escape") {
+        screenWakeLock.onUserGesture();
     }
-}, { passive: true });
+}, { passive: true, capture: true });
 
 // Prevent iPadOS / Safari pinch-to-zoom and double-tap-to-zoom across the app
 document.addEventListener("gesturestart", (e) => e.preventDefault(), { passive: false });
