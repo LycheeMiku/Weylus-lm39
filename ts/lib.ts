@@ -1241,6 +1241,8 @@ function pointerTypeToByte(t: string): number {
 
 const BINARY_EVENT_BYTES = 20;
 const TWIST_DISABLED = 0xFFFF;
+const STRAY_ZERO_CONTACT_MIN_EVENTS = 4;
+const STRAY_ZERO_CONTACT_MIN_MS = 120;
 
 class PenAngleFilter {
     hasSeenTwist: boolean = false;
@@ -1548,6 +1550,8 @@ class PointerHandler {
     activeContactNormY: number = 0.5;
     activeContactButtons: number = 1;
     activeContactPressure: number = 0.1;
+    activeZeroContactStreak: number = 0;
+    activeZeroContactSinceMs: number = 0;
     lastContactSendWallMs: number = 0;
     contactHeartbeatTimer: any = null;
     softEraser: boolean = false;
@@ -1680,6 +1684,8 @@ class PointerHandler {
             }
         } catch (_) {}
         this.activeContactPointerId = null;
+        this.activeZeroContactStreak = 0;
+        this.activeZeroContactSinceMs = 0;
         this.lastContactSendWallMs = 0;
         this.strokeFilter.reset();
         this.lastCoalescedBatchEndTs = 0;
@@ -1752,6 +1758,57 @@ class PointerHandler {
             return;
         }
 
+        let isMove = evTypeByte === PointerEventCode.MOVE;
+        let nowMs = performance.now();
+
+        if (
+            event.pointerType === "pen" &&
+            this.activeContactPointerId !== null &&
+            this.activeContactPointerType === "pen"
+        ) {
+            if (event.pointerId !== this.activeContactPointerId) {
+                if (evTypeByte === PointerEventCode.DOWN) {
+                    // Stale pen contact missed pointerup/cancel; cancel cleanly so Windows never pairs it with the new DOWN as a double-click.
+                    this.releaseActiveContact(PointerEventCode.CANCEL);
+                } else {
+                    return;
+                }
+            } else if (evTypeByte === PointerEventCode.ENTER) {
+                return;
+            } else if (isMove) {
+                let outerHasContact = (event.buttons & 0x3F) !== 0 || event.pressure > 0;
+                if (!outerHasContact) {
+                    if (this.activeZeroContactStreak === 0) {
+                        this.activeZeroContactSinceMs = nowMs;
+                    }
+                    this.activeZeroContactStreak++;
+                    if (
+                        this.activeZeroContactStreak < STRAY_ZERO_CONTACT_MIN_EVENTS ||
+                        (nowMs - this.activeZeroContactSinceMs) < STRAY_ZERO_CONTACT_MIN_MS
+                    ) {
+                        return;
+                    }
+                    // Sustained consecutive zero-contact hover moves (>=4 events over >=120ms):
+                    // browser genuinely missed pointerup; release stuck contact before handling hover.
+                    this.releaseActiveContact(PointerEventCode.UP);
+                } else {
+                    this.activeZeroContactStreak = 0;
+                    this.activeZeroContactSinceMs = 0;
+                }
+            } else if (evTypeByte === PointerEventCode.LEAVE) {
+                try {
+                    if (this.canvas.hasPointerCapture && this.canvas.hasPointerCapture(event.pointerId)) {
+                        return;
+                    }
+                } catch (_) {}
+                this.activeZeroContactStreak = 0;
+                this.activeZeroContactSinceMs = 0;
+            } else {
+                this.activeZeroContactStreak = 0;
+                this.activeZeroContactSinceMs = 0;
+            }
+        }
+
         if (evTypeByte === PointerEventCode.DOWN) {
             try {
                 this.canvas.setPointerCapture(event.pointerId);
@@ -1764,10 +1821,9 @@ class PointerHandler {
             } catch (_) {}
         }
 
-        let isMove = evTypeByte === PointerEventCode.MOVE;
-        let nowMs = performance.now();
         let isPureHoverMove =
             isMove &&
+            this.activeContactPointerId === null &&
             (event.buttons & 0x3F) === 0 &&
             event.pressure === 0 &&
             (this.lastSentButtons & ~32) === 0;
@@ -1778,6 +1834,8 @@ class PointerHandler {
         if (isPureHoverMove) {
             if (this.isDrawingUi) {
                 this.activeContactPointerId = null;
+                this.activeZeroContactStreak = 0;
+                this.activeZeroContactSinceMs = 0;
                 this.stopContactHeartbeat();
                 this.setDrawingUi(false);
             }
@@ -1881,8 +1939,21 @@ class PointerHandler {
             synthStartTs = batchEndTs - synthSpanTs;
         }
 
+        let outerButtons = event.buttons & 0x3F;
+        let outerIsContact =
+            evTypeByte === PointerEventCode.DOWN ||
+            (isMove && (outerButtons !== 0 || event.pressure > 0));
+        let mappedOuterPressure = event.pressure;
+        if (mappedOuterPressure > 0) {
+            if (gamma > 0 && Math.abs(gamma - 1.0) > 0.01) {
+                mappedOuterPressure = Math.pow(mappedOuterPressure, 1.0 / gamma);
+            }
+            mappedOuterPressure = Math.max(minP, Math.min(1.0, mappedOuterPressure));
+        }
+
         for (let i = 0; i < count; i++) {
             let ev = rawEvents[i];
+            let evPointerId = event.pointerId;
             let evTs = synthesizeTs
                 ? (synthStartTs + ((i + 1) / count) * synthSpanTs)
                 : (ev.timeStamp || nowMs);
@@ -1898,9 +1969,31 @@ class PointerHandler {
                 pressure = Math.max(minP, Math.min(1.0, pressure));
             }
 
-            // Preserve outer buttons if Safari coalesced sub-event omits it while pressure > 0
-            let evButtons = ev.buttons || (pressure > 0 ? event.buttons : 0);
             let evPointerType = ev.pointerType || event.pointerType || "pen";
+
+            if (
+                outerIsContact &&
+                isMove &&
+                evPointerType === "pen" &&
+                i < count - 1 &&
+                (ev.buttons & 0x3F) === 0 &&
+                pressure === 0
+            ) {
+                continue;
+            }
+
+            // Preserve outer buttons if Safari coalesced sub-event omits it while pressure > 0
+            let evButtons = ev.buttons || (outerIsContact ? outerButtons : 0);
+            if (evTypeByte === PointerEventCode.DOWN && (evButtons & 3) === 0) {
+                evButtons |= 1;
+            } else if (outerIsContact && isMove && (evButtons & 3) === 0 && pressure === 0) {
+                evButtons |= outerButtons || 1;
+            }
+            if (outerIsContact && isMove && evPointerType === "pen" && pressure === 0) {
+                pressure = mappedOuterPressure > 0
+                    ? mappedOuterPressure
+                    : (this.activeContactPressure > 0 ? this.activeContactPressure : Math.max(minP, 0.05));
+            }
             let isContact = (evButtons & 1) !== 0 || evTypeByte === PointerEventCode.DOWN || pressure > 0;
             let isSoftEraser = this.softEraser && evPointerType === "pen";
             if (isSoftEraser) {
@@ -1937,15 +2030,17 @@ class PointerHandler {
             if (i === count - 1) {
                 let drawingNow = isContact && !isLeave && evTypeByte !== PointerEventCode.UP;
                 if (drawingNow) {
-                    this.activeContactPointerId = ev.pointerId;
+                    this.activeContactPointerId = evPointerId;
                     this.activeContactPointerType = evPointerType;
                     this.activeContactNormX = normX;
                     this.activeContactNormY = normY;
                     this.activeContactButtons = evButtons & 0xFF;
                     this.activeContactPressure = pressure;
                     this.startContactHeartbeat();
-                } else if (this.activeContactPointerId === ev.pointerId || evTypeByte === PointerEventCode.UP || isLeave) {
+                } else if (this.activeContactPointerId === evPointerId || evTypeByte === PointerEventCode.UP || isLeave) {
                     this.activeContactPointerId = null;
+                    this.activeZeroContactStreak = 0;
+                    this.activeZeroContactSinceMs = 0;
                     this.stopContactHeartbeat();
                 }
                 this.setDrawingUi(drawingNow);
@@ -1962,9 +2057,9 @@ class PointerHandler {
 
             if (previewActive) {
                 if (evTypeByte === PointerEventCode.DOWN || (isMove && isContact)) {
-                    tabletEngine.addPoint(ev.pointerId, cssX, cssY, pressure, nowMs, isEraserActive);
+                    tabletEngine.addPoint(evPointerId, cssX, cssY, pressure, nowMs, isEraserActive);
                 } else if (evTypeByte === PointerEventCode.UP || isLeave) {
-                    tabletEngine.endStroke(ev.pointerId);
+                    tabletEngine.endStroke(evPointerId);
                 }
             }
 
@@ -2067,7 +2162,7 @@ class PointerHandler {
             let offset = written * BINARY_EVENT_BYTES;
             view.setUint8(offset + 0, evTypeByte);
             view.setUint8(offset + 1, pointerTypeToByte(evPointerType));
-            view.setUint16(offset + 2, ev.pointerId & 0xFFFF, true);
+            view.setUint16(offset + 2, evPointerId & 0xFFFF, true);
             view.setUint8(offset + 4, buttonsByte);
             view.setUint8(offset + 5, buttonBit & 0xFF);
             view.setUint16(offset + 6, qx, true);
@@ -3460,6 +3555,8 @@ function init() {
         if (pointerHandler) {
             pointerHandler.stopContactHeartbeat();
             pointerHandler.activeContactPointerId = null;
+            pointerHandler.activeZeroContactStreak = 0;
+            pointerHandler.activeZeroContactSinceMs = 0;
             pointerHandler.strokeFilter.reset();
             pointerHandler.lastCoalescedBatchEndTs = 0;
             pointerHandler.setDrawingUi(false);

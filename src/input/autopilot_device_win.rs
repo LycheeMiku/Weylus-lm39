@@ -26,6 +26,8 @@ const MIN_TRANSITION_GAP_US: u64 = 1_000;
 const MAX_CONSECUTIVE_INJECT_FAILURES: u32 = 5;
 const TRACE_MAX_BYTES: u64 = 256 * 1024;
 const SYSCALL_HANG_WARN_MS: u64 = 1_500;
+const STRAY_ZERO_CONTACT_MIN_EVENTS: u8 = 4;
+const STRAY_ZERO_CONTACT_MIN_MS: u64 = 120;
 
 fn freeze_trace_path() -> PathBuf {
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
@@ -192,6 +194,104 @@ fn pen_idle_action(in_range: bool, in_contact: bool, idle_for: Duration) -> PenI
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PenContactDecision {
+    Process { is_contact: bool, is_leave: bool },
+    Ignore,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_pen_contact_event(
+    in_contact: bool,
+    contact_pointer_id: Option<i64>,
+    event_type: PointerEventType,
+    pointer_id: i64,
+    has_primary: bool,
+    pressure: f64,
+    zero_contact_streak: &mut u8,
+    zero_contact_since: &mut Option<Instant>,
+    now: Instant,
+) -> PenContactDecision {
+    if event_type == PointerEventType::DOWN {
+        *zero_contact_streak = 0;
+        *zero_contact_since = None;
+        return PenContactDecision::Process {
+            is_contact: true,
+            is_leave: false,
+        };
+    }
+
+    if in_contact {
+        if let Some(active_id) = contact_pointer_id {
+            if pointer_id != active_id {
+                return PenContactDecision::Ignore;
+            }
+        }
+
+        match event_type {
+            PointerEventType::ENTER | PointerEventType::OVER => {
+                return PenContactDecision::Ignore;
+            }
+            PointerEventType::UP => {
+                *zero_contact_streak = 0;
+                *zero_contact_since = None;
+                return PenContactDecision::Process {
+                    is_contact: false,
+                    is_leave: false,
+                };
+            }
+            PointerEventType::CANCEL | PointerEventType::LEAVE | PointerEventType::OUT => {
+                *zero_contact_streak = 0;
+                *zero_contact_since = None;
+                return PenContactDecision::Process {
+                    is_contact: false,
+                    is_leave: true,
+                };
+            }
+            PointerEventType::MOVE => {
+                if has_primary || pressure > 0.0 {
+                    *zero_contact_streak = 0;
+                    *zero_contact_since = None;
+                    return PenContactDecision::Process {
+                        is_contact: true,
+                        is_leave: false,
+                    };
+                }
+                *zero_contact_streak = zero_contact_streak.saturating_add(1);
+                let since = *zero_contact_since.get_or_insert(now);
+                if *zero_contact_streak >= STRAY_ZERO_CONTACT_MIN_EVENTS
+                    && now.saturating_duration_since(since)
+                        >= Duration::from_millis(STRAY_ZERO_CONTACT_MIN_MS)
+                {
+                    *zero_contact_streak = 0;
+                    *zero_contact_since = None;
+                    return PenContactDecision::Process {
+                        is_contact: false,
+                        is_leave: false,
+                    };
+                }
+                return PenContactDecision::Ignore;
+            }
+            PointerEventType::DOWN => unreachable!(),
+        }
+    }
+
+    *zero_contact_streak = 0;
+    *zero_contact_since = None;
+    let is_leave = matches!(
+        event_type,
+        PointerEventType::CANCEL | PointerEventType::LEAVE | PointerEventType::OUT
+    );
+    let is_contact = match event_type {
+        PointerEventType::MOVE => has_primary || pressure > 0.0,
+        _ => false,
+    };
+    PenContactDecision::Process {
+        is_contact,
+        is_leave,
+    }
+}
+
 fn update_adaptive_backoff(current_backoff_us: u64, call_duration: Duration) -> u64 {
     if call_duration >= Duration::from_millis(40) {
         16_000
@@ -208,6 +308,9 @@ fn update_adaptive_backoff(current_backoff_us: u64, call_duration: Duration) -> 
 struct PenStateTracker {
     in_range: bool,
     in_contact: bool,
+    contact_pointer_id: Option<i64>,
+    zero_contact_move_streak: u8,
+    zero_contact_since: Option<Instant>,
     barrel_down: bool,
     eraser_down: bool,
     has_last: bool,
@@ -937,28 +1040,33 @@ impl InputDevice for WindowsInput {
 
         match event.pointer_type {
             PointerType::Pen => {
-                // Refresh watchdog activity before any early return / stationary deduplication
-                // so frontend static-press heartbeats keep long-press Ink-to-Shape alive.
-                self.last_pen_activity = Some(Instant::now());
-
                 let has_primary = event.buttons.contains(Button::PRIMARY);
                 let has_secondary = event.buttons.contains(Button::SECONDARY);
                 let has_eraser = event.buttons.contains(Button::ERASER);
+                let now = Instant::now();
 
-                let is_contact_event = match event.event_type {
-                    PointerEventType::DOWN => true,
-                    PointerEventType::UP => false,
-                    PointerEventType::CANCEL
-                    | PointerEventType::LEAVE
-                    | PointerEventType::OUT => false,
-                    PointerEventType::MOVE => has_primary || event.pressure > 0.0,
-                    PointerEventType::ENTER | PointerEventType::OVER => false,
+                let (is_contact_event, is_leave_event) = match evaluate_pen_contact_event(
+                    self.pen_tracker.in_contact,
+                    self.pen_tracker.contact_pointer_id,
+                    event.event_type,
+                    event.pointer_id,
+                    has_primary,
+                    event.pressure,
+                    &mut self.pen_tracker.zero_contact_move_streak,
+                    &mut self.pen_tracker.zero_contact_since,
+                    now,
+                ) {
+                    PenContactDecision::Process {
+                        is_contact,
+                        is_leave,
+                    } => (is_contact, is_leave),
+                    PenContactDecision::Ignore => return,
                 };
 
-                let is_leave_event = matches!(
-                    event.event_type,
-                    PointerEventType::CANCEL | PointerEventType::LEAVE | PointerEventType::OUT
-                );
+                // Refresh watchdog activity after filtering stray hover/mismatched-pointer frames
+                // so frontend static-press heartbeats keep long-press Ink-to-Shape alive without
+                // letting hover spam suppress the stuck-contact watchdog.
+                self.last_pen_activity = Some(now);
 
                 if is_leave_event {
                     if !self.pen_tracker.in_range && !self.pen_tracker.in_contact {
@@ -1147,6 +1255,15 @@ impl InputDevice for WindowsInput {
 
                 if ok {
                     self.pen_tracker.in_contact = next_in_contact;
+                    if next_in_contact {
+                        if !was_in_contact || event.event_type == PointerEventType::DOWN {
+                            self.pen_tracker.contact_pointer_id = Some(event.pointer_id);
+                        }
+                    } else {
+                        self.pen_tracker.contact_pointer_id = None;
+                        self.pen_tracker.zero_contact_move_streak = 0;
+                        self.pen_tracker.zero_contact_since = None;
+                    }
                     self.pen_tracker.in_range = next_in_range;
                     self.pen_tracker.barrel_down = has_secondary;
                     self.pen_tracker.eraser_down = has_eraser;
@@ -1746,5 +1863,311 @@ mod tests {
             assert_ne!(r_cancel, 0, "cancel failed: {e_cancel:?}");
             assert_ne!(r_leave, 0, "leave failed: {e_leave:?}");
         }
+    }
+
+    #[test]
+    fn test_pen_contact_ignores_stray_hover_move_same_pointer() {
+        let t0 = Instant::now();
+        let mut streak = 0u8;
+        let mut since = None;
+
+        // 1-3 stray zero-button, zero-pressure MOVE events within 46ms must be ignored.
+        for ms in [6u64, 18, 46] {
+            let d = evaluate_pen_contact_event(
+                true,
+                Some(7),
+                PointerEventType::MOVE,
+                7,
+                false,
+                0.0,
+                &mut streak,
+                &mut since,
+                t0 + Duration::from_millis(ms),
+            );
+            assert_eq!(d, PenContactDecision::Ignore);
+        }
+        assert_eq!(streak, 3);
+        assert!(since.is_some());
+
+        // Subsequent valid contact MOVE resets the stray counter.
+        let d_contact = evaluate_pen_contact_event(
+            true,
+            Some(7),
+            PointerEventType::MOVE,
+            7,
+            true,
+            0.12,
+            &mut streak,
+            &mut since,
+            t0 + Duration::from_millis(52),
+        );
+        assert_eq!(
+            d_contact,
+            PenContactDecision::Process {
+                is_contact: true,
+                is_leave: false,
+            }
+        );
+        assert_eq!(streak, 0);
+        assert!(since.is_none());
+
+        // Explicit UP immediately lifts contact with 0ms delay.
+        let d_up = evaluate_pen_contact_event(
+            true,
+            Some(7),
+            PointerEventType::UP,
+            7,
+            false,
+            0.0,
+            &mut streak,
+            &mut since,
+            t0 + Duration::from_millis(60),
+        );
+        assert_eq!(
+            d_up,
+            PenContactDecision::Process {
+                is_contact: false,
+                is_leave: false,
+            }
+        );
+    }
+
+    #[test]
+    fn test_pen_contact_ignores_mismatched_pointer_id() {
+        let t0 = Instant::now();
+        let mut streak = 0u8;
+        let mut since = None;
+
+        for (i, ev_type) in [
+            PointerEventType::MOVE,
+            PointerEventType::ENTER,
+            PointerEventType::OVER,
+            PointerEventType::LEAVE,
+            PointerEventType::OUT,
+            PointerEventType::UP,
+            PointerEventType::CANCEL,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let d = evaluate_pen_contact_event(
+                true,
+                Some(10),
+                *ev_type,
+                1,
+                false,
+                0.0,
+                &mut streak,
+                &mut since,
+                t0 + Duration::from_millis(i as u64 * 50),
+            );
+            assert_eq!(d, PenContactDecision::Ignore, "expected Ignore for {ev_type:?}");
+        }
+        assert_eq!(streak, 0);
+        assert!(since.is_none());
+    }
+
+    #[test]
+    fn test_pen_contact_ignores_enter_over_while_in_contact() {
+        let t0 = Instant::now();
+        let mut streak = 0u8;
+        let mut since = None;
+
+        for ev_type in [PointerEventType::ENTER, PointerEventType::OVER] {
+            let d = evaluate_pen_contact_event(
+                true,
+                Some(5),
+                ev_type,
+                5,
+                false,
+                0.0,
+                &mut streak,
+                &mut since,
+                t0,
+            );
+            assert_eq!(d, PenContactDecision::Ignore);
+        }
+        assert_eq!(streak, 0);
+        assert!(since.is_none());
+    }
+
+    #[test]
+    fn test_pen_contact_recovers_after_sustained_zero_contact_moves() {
+        let t0 = Instant::now();
+        let mut streak = 0u8;
+        let mut since = None;
+
+        // Even after >=120ms, fewer than 4 events must still wait.
+        for ms in [0u64, 50, 130] {
+            assert_eq!(
+                evaluate_pen_contact_event(
+                    true,
+                    Some(3),
+                    PointerEventType::MOVE,
+                    3,
+                    false,
+                    0.0,
+                    &mut streak,
+                    &mut since,
+                    t0 + Duration::from_millis(ms),
+                ),
+                PenContactDecision::Ignore
+            );
+        }
+
+        // 4th event at >=120ms releases stuck contact.
+        assert_eq!(
+            evaluate_pen_contact_event(
+                true,
+                Some(3),
+                PointerEventType::MOVE,
+                3,
+                false,
+                0.0,
+                &mut streak,
+                &mut since,
+                t0 + Duration::from_millis(140),
+            ),
+            PenContactDecision::Process {
+                is_contact: false,
+                is_leave: false,
+            }
+        );
+        assert_eq!(streak, 0);
+        assert!(since.is_none());
+
+        // Fast 4 events in <120ms must still be ignored.
+        for ms in [200u64, 210, 220, 230, 319] {
+            assert_eq!(
+                evaluate_pen_contact_event(
+                    true,
+                    Some(3),
+                    PointerEventType::MOVE,
+                    3,
+                    false,
+                    0.0,
+                    &mut streak,
+                    &mut since,
+                    t0 + Duration::from_millis(ms),
+                ),
+                PenContactDecision::Ignore
+            );
+        }
+        // Reaching >=120ms elapsed releases it.
+        assert_eq!(
+            evaluate_pen_contact_event(
+                true,
+                Some(3),
+                PointerEventType::MOVE,
+                3,
+                false,
+                0.0,
+                &mut streak,
+                &mut since,
+                t0 + Duration::from_millis(320),
+            ),
+            PenContactDecision::Process {
+                is_contact: false,
+                is_leave: false,
+            }
+        );
+    }
+
+    #[test]
+    fn test_pen_contact_allows_real_double_click_and_rapid_strokes() {
+        let t0 = Instant::now();
+        let mut streak = 0u8;
+        let mut since = None;
+
+        // First tap: DOWN -> UP
+        assert_eq!(
+            evaluate_pen_contact_event(
+                false,
+                None,
+                PointerEventType::DOWN,
+                1,
+                true,
+                0.15,
+                &mut streak,
+                &mut since,
+                t0,
+            ),
+            PenContactDecision::Process {
+                is_contact: true,
+                is_leave: false,
+            }
+        );
+        assert_eq!(
+            evaluate_pen_contact_event(
+                true,
+                Some(1),
+                PointerEventType::UP,
+                1,
+                false,
+                0.0,
+                &mut streak,
+                &mut since,
+                t0 + Duration::from_millis(35),
+            ),
+            PenContactDecision::Process {
+                is_contact: false,
+                is_leave: false,
+            }
+        );
+
+        // Second tap shortly after (even with a different pointer_id): DOWN -> UP
+        assert_eq!(
+            evaluate_pen_contact_event(
+                false,
+                None,
+                PointerEventType::DOWN,
+                2,
+                true,
+                0.18,
+                &mut streak,
+                &mut since,
+                t0 + Duration::from_millis(75),
+            ),
+            PenContactDecision::Process {
+                is_contact: true,
+                is_leave: false,
+            }
+        );
+        assert_eq!(
+            evaluate_pen_contact_event(
+                true,
+                Some(2),
+                PointerEventType::UP,
+                2,
+                false,
+                0.0,
+                &mut streak,
+                &mut since,
+                t0 + Duration::from_millis(105),
+            ),
+            PenContactDecision::Process {
+                is_contact: false,
+                is_leave: false,
+            }
+        );
+
+        // Contact MOVE while not in contact still initiates a stroke (rapid stroke recovery).
+        assert_eq!(
+            evaluate_pen_contact_event(
+                false,
+                None,
+                PointerEventType::MOVE,
+                2,
+                true,
+                0.2,
+                &mut streak,
+                &mut since,
+                t0 + Duration::from_millis(130),
+            ),
+            PenContactDecision::Process {
+                is_contact: true,
+                is_leave: false,
+            }
+        );
     }
 }
